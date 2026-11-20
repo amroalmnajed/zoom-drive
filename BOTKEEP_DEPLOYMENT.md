@@ -79,9 +79,9 @@ In the Botkeep dashboard, go to **Environment Variables** or **Secrets** and add
 - `TELEGRAM_CHAT_ID` - Your Telegram chat ID (numeric ID)
 
 ### Required Google Drive Credentials
-- `FOLDER_ID_1` - Google Drive folder ID for first category
-- `FOLDER_ID_2` - Google Drive folder ID for second category (if applicable)
-- Add more `FOLDER_ID_X` variables for additional categories
+- `g10` - Google Drive folder ID for G10 (IGCSE)
+- `g9` - Google Drive folder ID for G9 (Pre-IGCSE)
+- Add more folder variables for additional categories
 
 ### Google OAuth Tokens
 You have two options:

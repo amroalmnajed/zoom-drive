@@ -108,8 +108,8 @@ TELEGRAM_CHAT_ID=your_telegram_chat_id
 #### Google Drive (Multi-Account)
 ```env
 # Folder IDs (get these from Google Drive URL: https://drive.google.com/drive/folders/FOLDER_ID)
-FOLDER_ID_1=your_drive_folder_id_1
-FOLDER_ID_2=your_drive_folder_id_2
+g10=your_drive_folder_id_g10
+g9=your_drive_folder_id_g9
 
 # OAuth tokens (for local development with file-based auth)
 GOOGLE_TOKEN_G10_JSON='{"token":"..."}'
@@ -191,7 +191,7 @@ python bot_runtime.py --bot
    - Go to Railway Dashboard → Variables
    - Add all environment variables from `.env`
    - For Google tokens, paste the JSON content as strings (not file paths)
-   - **Important**: Set folder IDs as `FOLDER_ID_1`, `FOLDER_ID_2`, etc.
+   - **Important**: Set folder IDs as `g10`, `g9`, etc.
 
 3. **Configure Persistent Storage** (recommended):
    - Railway's filesystem is ephemeral - state files are lost on redeploy
@@ -236,7 +236,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    Under the **Environment** tab, add your credentials:
    - `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`, `ZOOM_USER_ID`
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-   - `FOLDER_ID_1`, `FOLDER_ID_2`
+   - `g10`, `g9`
    - `GOOGLE_TOKEN_G10_JSON`, `GOOGLE_TOKEN_G9_JSON`, etc. (paste JSON string directly)
    - `ENABLE_HEALTH_CHECK=true`
 4. **Persistent Storage (Render Disks)**:
@@ -279,7 +279,7 @@ Railway's filesystem is ephemeral - files are lost on each deployment. This affe
 All configuration must be set as Railway environment variables:
 - Zoom credentials (ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET, ZOOM_USER_ID)
 - Telegram credentials (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
-- Google Drive folder IDs (FOLDER_ID_1, FOLDER_ID_2, etc.)
+- Google Drive folder IDs (g10, g9, etc.)
 - Google OAuth tokens as JSON strings (GOOGLE_TOKEN_G10_JSON, etc.)
 
 ## Development Conventions

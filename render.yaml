@@ -36,9 +36,9 @@ services:
       - key: TELEGRAM_CHAT_ID
         sync: false
       # Google Drive Folders
-      - key: FOLDER_ID_1
+      - key: g10
         sync: false
-      - key: FOLDER_ID_2
+      - key: g9
         sync: false
       # Google OAuth Tokens (paste the JSON content as string)
       - key: GOOGLE_TOKEN_G10_JSON
