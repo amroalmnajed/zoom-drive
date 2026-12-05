@@ -317,6 +317,7 @@ def validate_config(need_google: bool = True) -> None:
         if not folder.get("name") or not folder.get("code"):
             problems.append(f"Grade account {key} needs both name and code.")
     configured_index_ids: set[str] = set()
+    configured_folder_ids: dict[str, str] = {}
     for grade in ("G9", "G10"):
         parts = PART_ROUTING.get(grade, {})
         if not isinstance(parts, dict) or not parts:
@@ -337,6 +338,13 @@ def validate_config(need_google: bool = True) -> None:
                 value = str(destination.get(field, "")).strip()
                 if not value or value.startswith("YOUR_"):
                     problems.append(f"{grade} Part {part_key} is missing a verified {field}.")
+            folder_id = str(destination.get("folder_id", "")).strip()
+            if folder_id and not folder_id.startswith("YOUR_"):
+                location = f"{grade} Part {part_key}"
+                owner = configured_folder_ids.get(folder_id)
+                if owner and owner != location:
+                    problems.append(f"Drive folder ID is reused by {owner} and {location}.")
+                configured_folder_ids[folder_id] = location
             index_id = str(destination.get("index_file_id", "")).strip()
             if index_id:
                 if index_id in configured_index_ids:
