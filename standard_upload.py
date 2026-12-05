@@ -13,11 +13,13 @@ from datetime import datetime, timezone
 from typing import Optional, Tuple
 
 import config
-from models import Recording
+from models import Recording, ZoomError
 from state import StateStore
 from undo_store import UndoStore
 from zoom_api import ZoomClient
-from drive_api import get_drive_service, get_next_session_number, upload_recording
+from drive_api import get_drive_service
+from routing import next_session_for_grade, resolve_destination, destination_folder
+from upload_lifecycle import complete_destination
 from telegram_bot import TelegramBot
 from error_handler import format_error_notification, log_error_with_traceback
 
@@ -254,10 +256,13 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
     )
 
     uploaded = skipped = failed = 0
+    def _shutdown_now() -> bool:
+        return bool(shutdown_requested() if callable(shutdown_requested) else shutdown_requested)
+
     try:
         for i, rec in enumerate(pending, start=1):
             # Check for shutdown signal before processing each recording
-            if shutdown_requested:
+            if _shutdown_now():
                 bot.send_message("🛑 <b>Run interrupted by shutdown signal.</b>")
                 log.info("Pipeline stopped due to shutdown signal.")
                 break
@@ -301,76 +306,39 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
                     failed += 1
                     continue
 
-            auto_s = get_next_session_number(drive, folder["id"])
-            session_num = bot.get_session_number(rec, folder, auto_s)
-            code = folder.get("code", "Course")
-            final_name = build_drive_filename(rec, code, session_num)
-
-            if dry_run:
-                bot.send_message(f"🧪 <b>[dry-run]</b> Would upload <code>{final_name}</code> to <b>{folder['name']}</b>")
-                uploaded += 1
-                continue
-
-            bot.send_message(f"🚀 <b>Starting Upload:</b> <code>{final_name}</code> to <b>{folder['name']}</b>...")
+            session_num = None
+            final_name = "unknown"
             try:
-                result = upload_recording(drive, zoom, rec, folder, session_num, bot=bot,
-                                         shutdown_requested=shutdown_requested)
-                result = result or {}
-                already_there = bool(result.get("existing"))
-                state.mark(rec.key, "uploaded", topic=rec.topic, folder=folder["name"],
-                           drive_file_id=result.get("id"))
-                uploaded += 1
-                if already_there:
-                    bot.send_message(f"ℹ️ <code>{final_name}</code> was already in <b>{folder['name']}</b> — not uploaded again.")
-                else:
-                    bot.send_message(f"✅ <b>Uploaded successfully:</b> <code>{final_name}</code>")
+                # Dry-runs do not authenticate to Drive; the resolver still enforces
+                # that the proposed destination is explicitly configured.
+                auto_s = 1 if dry_run else next_session_for_grade(drive, folder["code"])
+                session_num = bot.get_session_number(rec, folder, auto_s)
+                destination = resolve_destination(folder["code"], session_num)
+                part_folder = destination_folder(folder, destination)
+                code = folder.get("code", "Course")
+                final_name = build_drive_filename(rec, code, session_num)
 
-                # ── docx link ────────────────────────────────────────────
-                docx_info: dict = {}
-                link = result.get("webViewLink")
-                if link:
-                    try:
-                        from docx_updater import update_docx_in_drive
-                        log.info("Attempting to update docx in folder %s for session %d", folder['name'], session_num)
-                        docx_info = update_docx_in_drive(drive, folder["id"], rec, link, session_num)
-                        status = docx_info.get("status")
-                        log.info("Docx update result: status=%s, detail=%s", status, docx_info.get('detail'))
-                        if status == "updated":
-                            bot.send_message(f"📝 <b>Docx updated:</b> link added for session {session_num} "
-                                             f"({docx_info.get('detail', '')}).")
-                        elif status == "already_linked":
-                            bot.send_message(f"ℹ️ <b>Docx not changed:</b> {docx_info.get('detail')}.")
-                        else:
-                            bot.send_message(f"⚠️ <b>Docx not updated:</b> {docx_info.get('detail')}")
-                    except Exception as docx_exc:
-                        log.error("Docx update failed for folder %s: %s", folder['name'], docx_exc, exc_info=True)
-                        bot.send_message(f"⚠️ <b>Docx update failed in {folder['name']}:</b> {docx_exc}")
-                else:
-                    log.warning("No webViewLink in upload result, skipping docx update for folder %s", folder['name'])
-
-                # ── remember how to undo this ────────────────────────────
-                docx_updated = docx_info.get("status") == "updated"
-                if result.get("id") and (not already_there or docx_updated):
-                    entry_id = undo.add({
-                        "rec_key": rec.key,
-                        "topic": rec.topic,
-                        "folder_key": decision.folder_key,
-                        "folder_name": folder["name"],
-                        "session": session_num,
-                        "video_name": final_name,
-                        "video_id": result.get("id"),
-                        "video_uploaded": not already_there,
-                        "link": link,
-                        "docx_id": docx_info.get("file_id") if docx_updated else None,
-                        "docx_name": docx_info.get("file_name") if docx_updated else None,
-                        "docx_updated": docx_updated,
-                        "original_cell_xml": docx_info.get("original_cell_xml", []),
-                    })
+                if dry_run:
                     bot.send_message(
-                        f"Done with <code>{final_name}</code>. Made a mistake?",
-                        reply_markup={"inline_keyboard": [[
-                            {"text": "↩️ Undo this upload", "callback_data": f"undo:{entry_id}"}]]},
+                        f"🧪 <b>[dry-run]</b> Would upload <code>{final_name}</code> "
+                        f"to <b>{part_folder['name']}</b> (Part {destination['part_number']})."
                     )
+                    uploaded += 1
+                    continue
+
+                bot.send_message(
+                    f"🚀 <b>Starting Upload:</b> <code>{final_name}</code> to <b>{part_folder['name']}</b>..."
+                )
+                verified = complete_destination(
+                    bot=bot, drive=drive, zoom=zoom, rec=rec, grade_folder=folder,
+                    folder=part_folder, destination=destination, session_num=session_num,
+                    filename=final_name, state_store=state, undo=undo,
+                    shutdown_requested=_shutdown_now,
+                )
+                if verified:
+                    uploaded += 1
+                else:
+                    failed += 1
             except Exception as exc:
                 failed += 1
                 error_context = {
@@ -382,11 +350,7 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
                 }
                 log_error_with_traceback(exc, error_context)
                 state.mark(rec.key, "failed", topic=rec.topic, folder=folder["name"], error=str(exc))
-
-                # Use enhanced error notification
-                alert = format_error_notification(exc, error_context)
-                bot.send_message(alert)
-
+                bot.send_message(format_error_notification(exc, error_context))
     except KeyboardInterrupt:
         bot.send_message("⚠️ <b>Run interrupted.</b>")
 
