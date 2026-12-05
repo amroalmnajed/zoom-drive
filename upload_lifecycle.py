@@ -164,10 +164,10 @@ def complete_destination(
             "original_cell_xml": index_snapshot,
         }
         state_store.mark_destination(rec.key, dest_key, "index_updated", **state_fields)
-        state_store.mark_destination(rec.key, dest_key, "verified", **state_fields)
 
         if video_owned or docx_updated:
             entry_id = undo.add({
+                "idempotency_key": f"{rec.key}:{dest_key}:{drive_id}",
                 "rec_key": rec.key,
                 "state_destination": dest_key,
                 "topic": rec.topic,
@@ -194,6 +194,8 @@ def complete_destination(
                     {"text": "↩️ Undo this change", "callback_data": f"undo:{entry_id}"}
                 ]]},
             )
+        # Mark as verified only after the Undo record is durable.
+        state_store.mark_destination(rec.key, dest_key, "verified", **state_fields)
         bot.send_message(
             f"✅ <b>Verified:</b> <code>{filename}</code> in {folder['name']} "
             "(video + recording index)."
