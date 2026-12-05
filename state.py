@@ -53,6 +53,14 @@ class StateStore:
         if not isinstance(entry, dict):
             return False
         destinations = entry.get("_destinations")
+        expected = entry.get("_expected_grades", [])
+        if expected:
+            verified_grades = {
+                str(name).split(":", 1)[0].upper()
+                for name, value in (destinations or {}).items()
+                if isinstance(value, dict) and value.get("status") == "verified"
+            }
+            return all(str(grade).upper() in verified_grades for grade in expected)
         if isinstance(destinations, dict) and destinations:
             return all(
                 isinstance(value, dict) and value.get("status") == "verified"
@@ -74,6 +82,19 @@ class StateStore:
             self._data[key]["_destinations"] = destinations
         self._save()
 
+    def set_expected_grades(self, key: str, grades: list[str]) -> None:
+        """Persist all Grade destinations intended for this operation before it starts."""
+        entry = self._data.setdefault(key, {})
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid state entry for recording {key!r}")
+        existing = entry.get("_expected_grades", [])
+        if not isinstance(existing, list):
+            raise ValueError(f"Invalid expected Grade list for recording {key!r}")
+        merged = sorted({str(value).upper() for value in existing + grades if value})
+        entry["_expected_grades"] = merged
+        entry["at"] = self._now()
+        self._save()
+
     def mark_destination(self, key: str, destination_key: str, status: str, **info) -> None:
         """Update one Grade/Part independently without overwriting sibling destinations."""
         entry = self._data.setdefault(key, {})
@@ -85,7 +106,17 @@ class StateStore:
             "status": status, "at": self._now(), **info,
         }
         states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
-        if states and all(value == "verified" for value in states):
+        expected = entry.get("_expected_grades", [])
+        verified_grades = {
+            str(name).split(":", 1)[0].upper()
+            for name, value in destinations.items()
+            if isinstance(value, dict) and value.get("status") == "verified"
+        }
+        if expected:
+            complete = all(str(grade).upper() in verified_grades for grade in expected)
+        else:
+            complete = bool(states) and all(value == "verified" for value in states)
+        if complete:
             entry["status"] = "uploaded"
         elif any(value == "verified" for value in states):
             entry["status"] = "partial"
@@ -111,8 +142,18 @@ class StateStore:
                     self._data.pop(key, None)
             else:
                 states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
-                entry["status"] = "uploaded" if states and all(s == "verified" for s in states) else (
-                    "partial" if any(s == "verified" for s in states) else "failed"
+                expected = entry.get("_expected_grades", [])
+                verified_grades = {
+                    str(name).split(":", 1)[0].upper()
+                    for name, value in destinations.items()
+                    if isinstance(value, dict) and value.get("status") == "verified"
+                }
+                complete = (
+                    all(str(grade).upper() in verified_grades for grade in expected)
+                    if expected else bool(states) and all(value == "verified" for value in states)
+                )
+                entry["status"] = "uploaded" if complete else (
+                    "partial" if any(value == "verified" for value in states) else "failed"
                 )
                 entry["at"] = self._now()
             self._save()
