@@ -1,9 +1,6 @@
 name: Zoom to Drive Automation
 
 on:
-  schedule:
-    # Runs automatically every 6 hours (UTC 00:00, 06:00, 12:00, 18:00)
-    - cron: '0 */6 * * *'
   workflow_dispatch:
     # Allows you to trigger it manually anytime from your phone or GitHub
     inputs:
@@ -13,7 +10,7 @@ on:
         default: '7'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   process-recordings:
@@ -53,14 +50,14 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           SERVER_MODE: "1"
+          DATA_DIR: ${{ github.workspace }}
         run: |
           DAYS="${{ inputs.days }}"
           python bot_runtime.py --days "${DAYS:-7}"
 
-      - name: Save State Files (Commit processed.json)
+      - name: State persistence notice
         if: always()
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add processed.json undo_history.json 2>/dev/null || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update processed state [skip ci]" && git push)
+          echo "This GitHub Actions run is manual and uses run-local state only."
+          echo "Do not commit processed.json or undo_history.json to this public repository."
+          echo "For continuous operation, deploy the Telegram bot with a persistent DATA_DIR volume."
