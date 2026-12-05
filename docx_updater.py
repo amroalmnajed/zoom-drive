@@ -180,7 +180,7 @@ def _find_row(doc, session_num: int, when: Optional[datetime]):
             link_cell = cells[cols.link]
             label = f"table {ti}, row {ri + 1}"
             sess_text = cells[cols.session].text if cols.session is not None and cols.session < len(cells) else ""
-            has_session_value = bool(re.search(r"\\d", sess_text))
+            has_session_value = bool(re.search(r"\d", sess_text))
             if has_session_value:
                 if _session_matches(sess_text, session_num):
                     session_hits.append((link_cell, label))
@@ -320,21 +320,19 @@ def revert_link_in_document(doc, url: str, original_cell_xml: list[str]) -> str:
 # Drive wrappers
 # --------------------------------------------------------------------------- #
 def _download(drive, file_id: str) -> io.BytesIO:
+    """Download only a real binary DOCX index; native Google Docs need a Docs API writer."""
     from googleapiclient.http import MediaIoBaseDownload
-
-    # First, get file metadata to check if it's a Google Docs file
-    metadata = drive.files().get(fileId=file_id, fields="mimeType", supportsAllDrives=True).execute()
+    metadata = drive.files().get(
+        fileId=file_id, fields="id,name,mimeType,parents,trashed", supportsAllDrives=True
+    ).execute()
+    if metadata.get("trashed"):
+        raise ValueError(f"Configured index file {file_id} is in the Drive Bin.")
     mime_type = metadata.get("mimeType", "")
-
-    # Google Docs files need to be exported
-    if mime_type.startswith("application/vnd.google-apps"):
-        log.info("File is a Google Docs file (mimeType=%s), exporting as .docx", mime_type)
-        # export() does not accept supportsAllDrives; shared-drive files still export if the caller has access.
-        request = drive.files().export(fileId=file_id, mimeType=DOCX_MIME)
-    else:
-        # Binary file, download directly
-        request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
-
+    if mime_type == "application/vnd.google-apps.document":
+        raise ValueError("Native Google Docs indexes are not writable by this bot; configure a binary DOCX index or implement Docs API support.")
+    if mime_type != DOCX_MIME:
+        raise ValueError(f"Unsupported recording-index MIME type {mime_type!r}; expected a binary DOCX file.")
+    request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request)
     done = False
@@ -345,101 +343,78 @@ def _download(drive, file_id: str) -> io.BytesIO:
 
 
 def _upload(drive, file_id: str, doc) -> None:
+    """Write DOCX bytes back only to an existing binary DOCX file."""
     from googleapiclient.http import MediaIoBaseUpload
-
-    # Get file metadata to check if it's a Google Docs file
-    metadata = drive.files().get(fileId=file_id, fields="mimeType", supportsAllDrives=True).execute()
+    metadata = drive.files().get(
+        fileId=file_id, fields="id,mimeType,trashed", supportsAllDrives=True
+    ).execute()
+    if metadata.get("trashed"):
+        raise ValueError(f"Configured index file {file_id} is in the Drive Bin.")
     mime_type = metadata.get("mimeType", "")
-
+    if mime_type == "application/vnd.google-apps.document":
+        raise ValueError("Refusing to replace a native Google Doc with DOCX bytes; the Docs API is not configured.")
+    if mime_type != DOCX_MIME:
+        raise ValueError(f"Unsupported recording-index MIME type {mime_type!r}; expected a binary DOCX file.")
     out = io.BytesIO()
     doc.save(out)
     out.seek(0)
     media = MediaIoBaseUpload(out, mimetype=DOCX_MIME, resumable=True)
-
-    # If it's a Google Docs file, we need to convert it to a regular .docx file
-    if mime_type.startswith("application/vnd.google-apps"):
-        log.info("Converting Google Docs file to regular .docx")
-        # Update with conversion - this will convert Google Docs to binary .docx
-        drive.files().update(
-            fileId=file_id,
-            body={'mimeType': DOCX_MIME},
-            media_body=media,
-            supportsAllDrives=True,
-            fields="id"
-        ).execute()
-    else:
-        # Regular .docx file, just update
-        drive.files().update(fileId=file_id, media_body=media, supportsAllDrives=True, fields="id").execute()
-
-
-def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session_num: int) -> dict:
-    """
-    Add `web_view_link` to the row for `session_num` in the folder's .docx.
-
-    Returns a dict:
-      status             "updated" | "already_linked" | "not_found" | "skipped"
-      detail             human readable
-      file_id/file_name  the docx that was inspected / changed
-      original_cell_xml  (only when status == "updated") for undo
-    Raises ValueError only if the folder has no .docx at all.
-    """
-    log.info("update_docx_in_drive called: folder_id=%s, session_num=%d, link=%s", folder_id, session_num, web_view_link[:50] if web_view_link else "None")
-
-    if not web_view_link:
-        log.warning("No web_view_link provided, skipping docx update")
-        return {"status": "skipped", "detail": "no link to insert"}
-
-    # Search for .docx files by name (most reliable method)
-    query = (f"'{folder_id}' in parents and name contains '.docx' and trashed = false")
-    log.info("Searching for .docx files with query: %s", query)
-    result = drive.files().list(
-        q=query, fields="files(id, name, mimeType)", pageSize=20,
-        supportsAllDrives=True, includeItemsFromAllDrives=True,
+    drive.files().update(
+        fileId=file_id, media_body=media, supportsAllDrives=True, fields="id"
     ).execute()
-    files = result.get("files", [])
 
-    log.info("Found %d .docx files in folder %s", len(files), folder_id)
-    for f in files:
-        log.info("  - %s (id: %s, mimeType: %s)", f.get("name"), f.get("id"), f.get("mimeType"))
 
-    if not files:
-        log.error("No .docx file found in folder %s", folder_id)
-        raise ValueError(f"No .docx file found in folder {folder_id}.")
+def _link_target(doc, cell) -> Optional[str]:
+    """Return the unique external hyperlink target in a cell, if one exists."""
+    targets = _link_targets(doc)
+    found = {
+        targets.get(h.get(qn("r:id")))
+        for h in cell._tc.xpath(".//w:hyperlink")
+        if targets.get(h.get(qn("r:id")))
+    }
+    return next(iter(found)) if len(found) == 1 else None
 
+
+def _verify_index_link(drive, file_id: str, session_num: int, url: str, when: Optional[datetime]) -> bool:
+    doc = docx.Document(_download(drive, file_id))
+    cell, _label, linked_cell, ambiguous = _find_row(doc, session_num, when)
+    return bool(not ambiguous and linked_cell is not None and _link_target(doc, linked_cell) == url)
+
+
+def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session_num: int,
+                        index_file_id: Optional[str] = None) -> dict:
+    """Update and read-back verify one explicitly configured binary DOCX index file."""
+    if not web_view_link:
+        return {"status": "skipped", "detail": "no link to insert"}
+    if not index_file_id:
+        raise ValueError("An explicit, operator-verified index_file_id is required for this destination.")
+    metadata = drive.files().get(
+        fileId=index_file_id, fields="id,name,mimeType,parents,trashed", supportsAllDrives=True
+    ).execute()
+    if metadata.get("trashed"):
+        raise ValueError(f"Configured index file {index_file_id} is in the Drive Bin.")
+    parents = metadata.get("parents") or []
+    if parents and folder_id not in parents:
+        raise ValueError(f"Configured index file {index_file_id} is not inside destination folder {folder_id}.")
+    if metadata.get("mimeType") != DOCX_MIME:
+        if metadata.get("mimeType") == "application/vnd.google-apps.document":
+            raise ValueError("Native Google Docs indexes are not supported for writes; use a binary DOCX index.")
+        raise ValueError(f"Unsupported recording-index MIME type {metadata.get('mimeType')!r}; expected DOCX.")
+    file_info = {"id": index_file_id, "name": metadata.get("name", index_file_id)}
+    doc = docx.Document(_download(drive, index_file_id))
     when = rec.local_start()
-    log.info("Recording start time: %s (local)", when)
-    last: Optional[dict] = None
-    for f in files:
-        log.info("Checking docx: %s (id: %s)", f["name"], f["id"])
-        try:
-            doc = docx.Document(_download(drive, f["id"]))
-            log.info("Successfully downloaded and parsed docx: %s", f["name"])
-            result = link_session_in_document(doc, session_num, web_view_link, when)
-            log.info("link_session_in_document result: status=%s, detail=%s", result.status, result.detail)
-            info = {"status": result.status, "detail": result.detail,
-                    "file_id": f["id"], "file_name": f["name"]}
-
-            if result.status == "updated":
-                log.info("Uploading modified docx back to Drive (%s)...", result.detail)
-                _upload(drive, f["id"], doc)
-                log.info("Successfully uploaded modified docx")
-                info["original_cell_xml"] = result.original_cell_xml
-                return info
-            if result.status == "already_linked":
-                log.info("Session already linked in docx: %s", f["name"])
-                return info          # right row found, nothing to do
-            last = info
-        except Exception as exc:
-            log.error("Error processing docx file %s: %s", f["name"], exc, exc_info=True)
-            last = {"status": "error", "detail": f"error processing {f['name']}: {str(exc)}",
-                    "file_id": f["id"], "file_name": f["name"]}
-
-    assert last is not None
-    names = ", ".join(f["name"] for f in files)
-    last["detail"] = f"no row for session {session_num} in: {names}"
-    log.warning("No matching row found for session %d in any docx file: %s", session_num, names)
-    return last
-
+    result = link_session_in_document(doc, session_num, web_view_link, when)
+    info = {"status": result.status, "detail": result.detail, "file_id": file_info["id"], "file_name": file_info["name"]}
+    if result.status == "updated":
+        _upload(drive, index_file_id, doc)
+        if not _verify_index_link(drive, index_file_id, session_num, web_view_link, when):
+            raise RuntimeError(f"Index update for session {session_num} could not be verified after write.")
+        info["original_cell_xml"] = result.original_cell_xml
+        info["detail"] = result.detail + " (read-back verified)"
+    elif result.status == "already_linked":
+        if not _verify_index_link(drive, index_file_id, session_num, web_view_link, when):
+            raise RuntimeError(f"Index link for session {session_num} does not match the uploaded video URL.")
+    return info
 
 def revert_docx_in_drive(drive, file_id: str, url: str, original_cell_xml: list[str]) -> str:
     """Undo `update_docx_in_drive`. Returns "reverted" or "not_found"."""
