@@ -44,17 +44,30 @@ class UndoStore:
         os.replace(tmp, self.path)
 
     def add(self, entry: dict) -> str:
-        """Add an entry to undo history.
+        """Add an Undo entry, idempotently reusing an active lifecycle key."""
+        idempotency_key = entry.get("idempotency_key")
+        if idempotency_key:
+            existing = next(
+                (item for item in self._data
+                 if item.get("idempotency_key") == idempotency_key and not item.get("undone")),
+                None,
+            )
+            if existing:
+                entry_id = existing["id"]
+                created_at = existing.get("at", datetime.now(timezone.utc).isoformat())
+                existing.update(entry)
+                existing["id"] = entry_id
+                existing["at"] = created_at
+                existing["undone"] = False
+                self._save()
+                return entry_id
 
-        Args:
-            entry: Dictionary with upload/docx metadata
-
-        Returns:
-            Unique entry ID for undo operations
-        """
-        entry = {"id": uuid.uuid4().hex[:10],
-                 "at": datetime.now(timezone.utc).isoformat(),
-                 "undone": False, **entry}
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "at": datetime.now(timezone.utc).isoformat(),
+            "undone": False,
+            **entry,
+        }
         self._data.append(entry)
         self._save()
         return entry["id"]
