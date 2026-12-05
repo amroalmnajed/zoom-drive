@@ -69,37 +69,21 @@ class FakeZoom:
 
 
 class TestGoogleDocsExport(unittest.TestCase):
-    def test_export_omits_supports_all_drives(self):
-        calls = {}
-
+    def test_native_google_doc_is_explicitly_unsupported_for_writes(self):
+        calls = {"export": 0}
         class Drive:
             def files(self):
                 return self
-
             def get(self, **kw):
                 return types.SimpleNamespace(execute=lambda: {
                     "mimeType": "application/vnd.google-apps.document"
                 })
-
             def export(self, **kw):
-                calls["export"] = kw
-                if "supportsAllDrives" in kw:
-                    raise TypeError("Got an unexpected keyword argument supportsAllDrives")
-                return types.SimpleNamespace(data=b"exported-docx")
-
-        class Down:
-            def __init__(self, fh, req):
-                self.fh, self.req = fh, req
-
-            def next_chunk(self):
-                self.fh.write(self.req.data)
-                return None, True
-
-        with patch("googleapiclient.http.MediaIoBaseDownload", Down):
-            buf = docx_updater._download(Drive(), "FILE1")
-        self.assertEqual(buf.getvalue(), b"exported-docx")
-        self.assertNotIn("supportsAllDrives", calls["export"])
-        self.assertEqual(calls["export"]["mimeType"], docx_updater.DOCX_MIME)
+                calls["export"] += 1
+                raise AssertionError("Native Google Docs export is not supported for updates")
+        with self.assertRaisesRegex(ValueError, "Native Google Docs"):
+            docx_updater._download(Drive(), "FILE1")
+        self.assertEqual(calls["export"], 0)
 
     def test_binary_download_keeps_supports_all_drives(self):
         calls = {}
