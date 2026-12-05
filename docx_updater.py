@@ -61,7 +61,7 @@ class _Cols:
 @dataclass
 class LinkResult:
     """Outcome of trying to link one session inside one document."""
-    status: str                      # "updated" | "already_linked" | "not_found"
+    status: str                      # updated | already_linked | conflict | ambiguous | not_found
     detail: str = ""
     # XML of everything that was in the Link cell before we touched it (undo).
     original_cell_xml: list[str] = field(default_factory=list)
@@ -394,8 +394,8 @@ def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session
     if metadata.get("trashed"):
         raise ValueError(f"Configured index file {index_file_id} is in the Drive Bin.")
     parents = metadata.get("parents") or []
-    if parents and folder_id not in parents:
-        raise ValueError(f"Configured index file {index_file_id} is not inside destination folder {folder_id}.")
+    if folder_id not in parents:
+        raise ValueError(f"Configured index file {index_file_id} is not verified inside destination folder {folder_id}.")
     if metadata.get("mimeType") != DOCX_MIME:
         if metadata.get("mimeType") == "application/vnd.google-apps.document":
             raise ValueError("Native Google Docs indexes are not supported for writes; use a binary DOCX index.")
