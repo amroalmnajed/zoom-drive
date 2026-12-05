@@ -26,6 +26,8 @@ Run this command in your terminal (in the zoom-drive folder):
 
 ```bash
 python prepare_botkeep_deploy.py
+
+Rebuild this package after pulling updates; it must include `routing.py` and `upload_lifecycle.py`.
 ```
 
 This will create `botkeep_deploy.zip` with all necessary files.
@@ -79,9 +81,15 @@ In the Botkeep dashboard, go to **Environment Variables** or **Secrets** and add
 - `TELEGRAM_CHAT_ID` - Your Telegram chat ID (numeric ID)
 
 ### Required Google Drive Credentials
-- `g10` - Google Drive folder ID for G10 (IGCSE)
-- `g9` - Google Drive folder ID for G9 (Pre-IGCSE)
-- Add more folder variables for additional categories
+- `PART_ROUTING_JSON` - JSON mapping with operator-verified `folder_id` and `index_file_id` values for each G9/G10 Part
+
+Example (replace every placeholder with a verified Drive ID):
+
+```json
+{"G9":{"1":{"folder_id":"G9_PART1_FOLDER_ID","index_file_id":"G9_PART1_DOCX_ID"}},"G10":{"1":{"folder_id":"G10_PART1_FOLDER_ID","index_file_id":"G10_PART1_DOCX_ID"}}}
+```
+
+Part keys must be contiguous from `1`. G9 uses 4 sessions per Part and G10 uses 10 sessions per Part. Only binary `.docx` indexes are supported; native Google Docs require a separately implemented Docs API writer.
 
 ### Google OAuth Tokens
 You have two options:
@@ -195,7 +203,7 @@ If you encounter issues:
 - [ ] Recordings are fetched from Zoom
 - [ ] Uploads to Google Drive work
 - [ ] State files persist after restart
-- [ ] Undo functionality works
+- [ ] Undo functionality works (existing files are never deleted; bot-created files move to Drive Bin by default)
 - [ ] Logs show no critical errors
 
 ---
