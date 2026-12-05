@@ -315,7 +315,7 @@ def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, desc
 
 
 def _query_resume_offset(upload_uri: str, total_size: int) -> int:
-    """Ask Drive how many bytes it has received so far (for crash recovery)."""
+    """Ask Drive how many bytes it has acknowledged after an ambiguous chunk response."""
     resp = requests.put(
         upload_uri,
         headers={"Content-Range": f"bytes */{total_size}", "Content-Length": "0"},
