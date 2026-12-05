@@ -105,15 +105,17 @@ TELEGRAM_BOT_TOKEN=your_telegram_bot_token
 TELEGRAM_CHAT_ID=your_telegram_chat_id
 ```
 
-#### Google Drive (Multi-Account)
+#### Google Drive (Separate Grade Accounts + Explicit Part Destinations)
 ```env
-# Folder IDs (get these from Google Drive URL: https://drive.google.com/drive/folders/FOLDER_ID)
-g10=your_drive_folder_id_g10
-g9=your_drive_folder_id_g9
-
 # OAuth tokens (for local development with file-based auth)
 GOOGLE_TOKEN_G10_JSON='{"token":"..."}'
 GOOGLE_TOKEN_G9_JSON='{"token":"..."}'
+
+# Required: replace every placeholder with manually verified Drive IDs.
+# Each Part has its own video folder and binary DOCX index file ID.
+PART_ROUTING_JSON={"G9":{"1":{"folder_id":"VERIFIED_G9_PART1_FOLDER_ID","index_file_id":"VERIFIED_G9_PART1_DOCX_ID"}},"G10":{"1":{"folder_id":"VERIFIED_G10_PART1_FOLDER_ID","index_file_id":"VERIFIED_G10_PART1_DOCX_ID"}}}
+
+# Do not set g9/g10 as destination IDs. These historical values are not assumed to be roots or Parts.
 ```
 
 #### Optional Settings
@@ -129,14 +131,47 @@ HTTP_TIMEOUT_SECONDS=120
 ZOOM_RATE_LIMIT=10
 ```
 
-### Folder Configuration
+### Grade, cumulative Session, and Part routing
 
-Folder IDs are configured via environment variables for security and deployment flexibility:
+`FOLDERS` in `config.py` defines the Grade-specific account/token profile and keyword classification only. It is not a source of Drive destination IDs.
 
-1. **For local development**: Set folder IDs in your `.env` file
-2. **For Railway/Cloud deployment**: Set them as environment variables in the Railway dashboard
+The cumulative session formula is:
 
-The folder routing rules (keywords, names, codes) are defined in `config.py`. To add or modify folders, edit the `FOLDERS` dictionary in `config.py` and add corresponding `FOLDER_ID_N` environment variables.
+`part_number = floor((session_number - 1) / sessions_per_part) + 1`
+
+- G9 has 4 sessions per Part (G9 S14 → Part 4).
+- G10 has 10 sessions per Part (G10 S27 → Part 3).
+- Session numbers never reset at a Part boundary.
+
+`PART_ROUTING_JSON` is mandatory for both Grades. Its schema is an object keyed by Grade and numeric Part:
+
+```json
+{
+  "G9": {
+    "1": {"folder_id": "VERIFIED_G9_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART1_DOCX_ID"},
+    "2": {"folder_id": "VERIFIED_G9_PART2_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART2_DOCX_ID"}
+  },
+  "G10": {
+    "1": {"folder_id": "VERIFIED_G10_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G10_PART1_DOCX_ID"}
+  }
+}
+```
+
+Every Part key must be contiguous from `1`, and every destination must specify both IDs. Operators must manually verify each folder ID and index file ID in Google Drive. The bot refuses missing mappings; it does not fall back to a Grade folder or create Part folders.
+
+Only binary `.docx` indexes are supported for writing. Native Google Docs are explicitly rejected because this application does not currently use the Google Docs API. An index file must be in the configured Part folder, and the intended Session row/link is verified after writing.
+
+### Upload lifecycle
+
+Each `(recording_key, Grade:Part)` destination is stored independently. Upload success and index completion are separate: a destination is fully verified only after the video has a verifiable Drive file ID and its intended index URL has been read back successfully. If the video succeeded but the index failed, the next run retries the index using the stored Drive file ID; it does not upload a duplicate video.
+
+Legacy `processed.json` entries remain readable. New destination records are nested under `_destinations`; state writes are atomic.
+
+### Undo safety
+
+Undo only trashes a video when its entry explicitly proves that the current operation created it. Files reported as pre-existing, and legacy entries without ownership metadata, are not deleted. The default is to move bot-created files to the Drive Bin. Permanent deletion requires both `UNDO_DELETE_PERMANENTLY=1` and `UNDO_PERMANENT_DELETE_CONFIRM=I_UNDERSTAND_PERMANENT_DELETE`, plus a clearly labelled second confirmation in Telegram.
+
+`/reset` requires a confirmation and saves a timestamped backup of `processed.json`; it does not clear Undo history.
 
 ## Usage
 
@@ -173,7 +208,7 @@ python bot_runtime.py --bot
 - `/undo` - Undo a recent upload + docx link
 - `/status` - Show processed recordings count
 - `/stats` - Detailed statistics
-- `/reset` - Clear processed history
+- `/reset` - Back up and clear processed state after confirmation
 - `/backup` - Download state backup
 - `/restore` - Upload backup file to restore state
 - `/help` - Show available commands
@@ -236,7 +271,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    Under the **Environment** tab, add your credentials:
    - `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`, `ZOOM_USER_ID`
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-   - `g10`, `g9`
+   - `PART_ROUTING_JSON` (operator-verified Part video-folder and DOCX-index IDs)
    - `GOOGLE_TOKEN_G10_JSON`, `GOOGLE_TOKEN_G9_JSON`, etc. (paste JSON string directly)
    - `ENABLE_HEALTH_CHECK=true`
 4. **Persistent Storage (Render Disks)**:
