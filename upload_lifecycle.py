@@ -58,7 +58,7 @@ def complete_destination(
                 raise UploadLifecycleError(
                     f"Previously uploaded Drive file {drive_id} is not verified in the configured Part folder."
                 )
-            if rec.file_size and metadata.get("size") and int(metadata["size"]) != int(rec.file_size):
+            if getattr(rec, "file_size", None) and metadata.get("size") and int(metadata["size"]) != int(rec.file_size):
                 raise UploadLifecycleError(
                     f"Previously uploaded Drive file {drive_id} has a different size from this Zoom recording."
                 )
