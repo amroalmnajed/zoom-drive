@@ -105,9 +105,24 @@ def complete_destination(
             web_view_link=link, video_owned=video_owned,
         )
 
+        def _save_index_snapshot(snapshot: dict) -> None:
+            state_store.mark_destination(
+                rec.key, dest_key, "index_pending",
+                topic=rec.topic, grade=destination["grade"],
+                part_number=destination["part_number"],
+                destination_folder_id=destination["folder_id"],
+                index_file_id=destination["index_file_id"],
+                session_number=session_num, drive_file_id=drive_id,
+                web_view_link=link, video_owned=video_owned,
+                docx_id=snapshot["file_id"],
+                docx_name=snapshot["file_name"],
+                original_cell_xml=snapshot["original_cell_xml"],
+            )
+
         index_info = update_docx_in_drive(
             drive, destination["folder_id"], rec, link, session_num,
             index_file_id=destination["index_file_id"],
+            before_write=_save_index_snapshot,
         )
         if index_info.get("status") not in {"updated", "already_linked"}:
             raise UploadLifecycleError(
@@ -115,39 +130,39 @@ def complete_destination(
                 f"({index_info.get('status', 'unknown')}): {index_info.get('detail', '')}"
             )
 
-        state_store.mark_destination(
-            rec.key, dest_key, "index_updated",
-            topic=rec.topic, grade=destination["grade"],
-            part_number=destination["part_number"],
-            destination_folder_id=destination["folder_id"],
-            index_file_id=destination["index_file_id"],
-            session_number=session_num, drive_file_id=drive_id,
-            web_view_link=link, video_owned=video_owned,
-            index_result=index_info.get("status"),
-            index_file_id_verified=index_info.get("file_id", destination["index_file_id"]),
+        stored_index = state_store.get_destination(rec.key, dest_key) or {}
+        index_snapshot = stored_index.get("original_cell_xml") or index_info.get("original_cell_xml", [])
+        docx_id = stored_index.get("docx_id") or index_info.get("file_id")
+        docx_name = stored_index.get("docx_name") or index_info.get("file_name")
+        docx_updated = bool(index_snapshot and docx_id)
+        folder_key = next(
+            (key for key, value in config.FOLDERS.items() if value.get("code") == destination["grade"]),
+            None,
         )
-        state_store.mark_destination(
-            rec.key, dest_key, "verified",
-            topic=rec.topic, grade=destination["grade"],
-            part_number=destination["part_number"],
-            destination_folder_id=destination["folder_id"],
-            index_file_id=destination["index_file_id"],
-            session_number=session_num, drive_file_id=drive_id,
-            web_view_link=link, video_owned=video_owned,
-            index_result=index_info.get("status"),
-            index_file_id_verified=index_info.get("file_id", destination["index_file_id"]),
-        )
+        if folder_key is None:
+            raise UploadLifecycleError(f"No Grade OAuth/token configuration exists for {destination['grade']}.")
 
-        docx_updated = index_info.get("status") == "updated"
+        state_fields = {
+            "topic": rec.topic, "grade": destination["grade"],
+            "part_number": destination["part_number"],
+            "destination_folder_id": destination["folder_id"],
+            "index_file_id": destination["index_file_id"],
+            "session_number": session_num, "drive_file_id": drive_id,
+            "web_view_link": link, "video_owned": video_owned,
+            "index_result": index_info.get("status"),
+            "index_file_id_verified": index_info.get("file_id", destination["index_file_id"]),
+            "docx_id": docx_id, "docx_name": docx_name,
+            "original_cell_xml": index_snapshot,
+        }
+        state_store.mark_destination(rec.key, dest_key, "index_updated", **state_fields)
+        state_store.mark_destination(rec.key, dest_key, "verified", **state_fields)
+
         if video_owned or docx_updated:
             entry_id = undo.add({
                 "rec_key": rec.key,
                 "state_destination": dest_key,
                 "topic": rec.topic,
-                "folder_key": next(
-                    (key for key, value in config.FOLDERS.items()
-                     if value.get("code") == destination["grade"]), None
-                ),
+                "folder_key": folder_key,
                 "folder_name": folder["name"],
                 "grade": destination["grade"],
                 "part_number": destination["part_number"],
@@ -159,10 +174,10 @@ def complete_destination(
                 "video_owned": video_owned,
                 "ownership": "created_by_this_operation" if video_owned else "pre_existing",
                 "link": link,
-                "docx_id": index_info.get("file_id") if docx_updated else None,
-                "docx_name": index_info.get("file_name") if docx_updated else None,
+                "docx_id": docx_id if docx_updated else None,
+                "docx_name": docx_name if docx_updated else None,
                 "docx_updated": docx_updated,
-                "original_cell_xml": index_info.get("original_cell_xml", []),
+                "original_cell_xml": index_snapshot if docx_updated else [],
             })
             bot.send_message(
                 f"Done with <code>{filename}</code> in {folder['name']}. Made a mistake?",
