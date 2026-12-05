@@ -121,13 +121,12 @@ def retry_session_for_grade(state_store, recording_key: str, grade: str) -> int 
         session_number = entry.get("session_number")
         if isinstance(session_number, int) and not isinstance(session_number, bool) and session_number > 0:
             pending.append(session_number)
-    unique = sorted(set(pending))
-    if len(unique) > 1:
+    if len(pending) > 1:
         raise RoutingConfigurationError(
             f"Multiple incomplete {grade} destinations exist for recording {recording_key!r} "
-            f"(sessions {unique}); refusing to choose one automatically."
+            f"(sessions {sorted(pending)}); refusing to choose one automatically."
         )
-    return unique[0] if unique else None
+    return pending[0] if pending else None
 
 
 def next_session_for_grade(drive, grade: str) -> int:
@@ -160,10 +159,15 @@ def next_session_for_grade(drive, grade: str) -> int:
                     "refusing to guess Session S1 or any other number."
                 ) from exc
             for item in result.get("files", []):
-                match = re.search(r"_S(\d+)\.mp4$", item.get("name", ""), re.IGNORECASE)
+                match = re.search(r"_(G9|G10)_S(\d+)\.mp4$", item.get("name", ""), re.IGNORECASE)
                 if not match:
                     continue
-                session = int(match.group(1))
+                filename_grade = match.group(1).upper()
+                if filename_grade != grade:
+                    raise RoutingConfigurationError(
+                        f"{filename_grade} recording {item.get('name')} is present in a {grade} Part folder."
+                    )
+                session = int(match.group(2))
                 expected_part, _within_part = part_for_session(grade, session)
                 expected_entry = _part_map(grade).get(str(expected_part))
                 expected_folder = (
