@@ -238,6 +238,15 @@ class TestDestinationState(unittest.TestCase):
         with self.assertRaisesRegex(RoutingConfigurationError, "Multiple incomplete G9 destinations"):
             retry_session_for_grade(state, "rec", "G9")
 
+    def test_legacy_forget_does_not_erase_other_part_destinations(self):
+        state = StateStore(self.state_path)
+        state.set_expected_grades("rec", ["G9", "G10"])
+        state.mark_destination("rec", "G9:P1", "verified", drive_file_id="G9FILE")
+        state.mark_destination("rec", "G10:P1", "failed", drive_file_id="G10FILE")
+        state.forget("rec")
+        self.assertEqual(state.get_destination("rec", "G9:P1")["drive_file_id"], "G9FILE")
+        self.assertEqual(state.get_destination("rec", "G10:P1")["status"], "failed")
+        self.assertFalse(state.should_hide("rec"))
     def test_legacy_processed_entries_remain_readable(self):
         self.state_path.write_text(json.dumps({"old-rec": {"status": "uploaded", "folder": "IGCSE"}}))
         state = StateStore(self.state_path)
