@@ -164,11 +164,7 @@ def _cell_has_link(cell) -> bool:
 
 
 def _find_row(doc, session_num: int, when: Optional[datetime]):
-    """
-    Locate the Link cell for `session_num` in any table.
-
-    Returns (link_cell, label, already_linked_cell_or_None).
-    """
+    """Locate exactly one intended Link cell; return explicit ambiguity when duplicates exist."""
     layout = _document_layout(doc)
     log.info("Document layout: session_col=%s, date_col=%s, link_col=%s", layout.session, layout.date, layout.link)
     session_hits, date_hits = [], []
@@ -176,46 +172,31 @@ def _find_row(doc, session_num: int, when: Optional[datetime]):
     for ti, table in enumerate(doc.tables, start=1):
         cols, start = _table_columns(table, layout)
         if not cols:
-            log.debug("Table %d: no valid columns, skipping", ti)
             continue
-        log.info("Table %d: cols.session=%s, cols.date=%s, cols.link=%s, start_row=%d, total_rows=%d",
-                 ti, cols.session, cols.date, cols.link, start, len(table.rows))
         for ri in range(start, len(table.rows)):
             cells = table.rows[ri].cells
             if cols.link >= len(cells):
-                log.debug("Table %d row %d: link column %d out of range (has %d cells)", ti, ri+1, cols.link, len(cells))
                 continue
             link_cell = cells[cols.link]
             label = f"table {ti}, row {ri + 1}"
-
             sess_text = cells[cols.session].text if cols.session is not None and cols.session < len(cells) else ""
-            has_session_value = bool(re.search(r"\d", sess_text))
-
+            has_session_value = bool(re.search(r"\\d", sess_text))
             if has_session_value:
                 if _session_matches(sess_text, session_num):
-                    log.info("Found session match in %s: session_text='%s'", label, sess_text)
                     session_hits.append((link_cell, label))
-                else:
-                    log.debug("Session mismatch in %s: session_text='%s' != %d", label, sess_text, session_num)
-                # A row with a *different* session number is never our row,
-                # no matter what its date looks like.
             elif cols.date is not None and cols.date < len(cells):
-                date_text = cells[cols.date].text
-                if _date_matches(date_text, when):
-                    log.info("Found date match in %s: date_text='%s'", label, date_text)
+                if _date_matches(cells[cols.date].text, when):
                     date_hits.append((link_cell, label))
-                else:
-                    log.debug("Date mismatch in %s: date_text='%s' != %s", label, date_text, when)
 
-    log.info("Session hits: %d, Date hits: %d", len(session_hits), len(date_hits))
     hits = session_hits or date_hits
+    if len(hits) > 1:
+        return None, f"ambiguous: {len(hits)} rows match session {session_num}", None, True
     if not hits:
-        return None, "", None
-    for cell, label in hits:
-        if not _cell_has_link(cell):
-            return cell, label, None
-    return None, hits[0][1], hits[0][0]
-
+        return None, "", None, False
+    cell, label = hits[0]
+    if not _cell_has_link(cell):
+        return cell, label, None, False
+    return None, label, cell, False
 
 # --------------------------------------------------------------------------- #
 # Writing the hyperlink
@@ -281,14 +262,22 @@ def _write_link(doc, cell, url: str, text: str = "Link") -> list[str]:
 
 
 def link_session_in_document(doc, session_num: int, url: str, when: Optional[datetime]) -> LinkResult:
-    cell, label, linked_cell = _find_row(doc, session_num, when)
+    cell, label, linked_cell, ambiguous = _find_row(doc, session_num, when)
+    if ambiguous:
+        return LinkResult("ambiguous", label)
     if cell is None and linked_cell is not None:
-        return LinkResult("already_linked", f"session {session_num} ({label}) already has a link")
+        targets = _link_targets(doc)
+        linked_urls = [
+            targets.get(h.get(qn("r:id")))
+            for h in linked_cell._tc.xpath(".//w:hyperlink")
+        ]
+        if url in linked_urls:
+            return LinkResult("already_linked", f"session {session_num} ({label}) already links to this video")
+        return LinkResult("conflict", f"session {session_num} ({label}) already contains a different link")
     if cell is None:
         return LinkResult("not_found", f"no row for session {session_num}")
     original = _write_link(doc, cell, url)
     return LinkResult("updated", f"session {session_num} ({label})", original)
-
 
 # --------------------------------------------------------------------------- #
 # Undo: put the Link cell back exactly as it was
