@@ -95,11 +95,13 @@ class SimulatedResumableSession:
         self.data_attempts = 0
         self.completed = False
         self.query_ranges = []
+        self.query_auth = []
 
     def put(self, _url, headers=None, data=None, **_kwargs):
         headers = headers or {}
         if headers.get("Content-Range", "").startswith("bytes */"):
             self.query_ranges.append(headers["Content-Range"])
+            self.query_auth.append(headers.get("Authorization"))
             if self.completed:
                 return FakeResponse(200, payload={"id": "VID"})
             if self.remote:
@@ -205,6 +207,7 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(creds.refresh_count, 1)
         self.assertTrue(result["created"])
         self.assertIn("bytes */8", server.query_ranges)
+        self.assertIn("Bearer refreshed-token", server.query_auth)
     def test_retry_exhaustion_stops_without_claiming_success(self):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(429, False)] * 10)
