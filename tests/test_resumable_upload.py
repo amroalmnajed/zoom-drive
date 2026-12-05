@@ -179,6 +179,37 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertTrue(zoom.starts)
         return zoom, server
 
+    def test_existing_file_is_reused_without_claiming_ownership(self):
+        existing = {
+            "id": "VID",
+            "name": self.drive.metadata["name"],
+            "webViewLink": self.drive.metadata["webViewLink"],
+            "size": str(len(SOURCE)),
+            "parents": ["folder"],
+        }
+        with patch.object(drive_api, "find_file", return_value=existing), patch.object(
+            drive_api, "_load_google_credentials", side_effect=AssertionError("must not upload")
+        ):
+            result = drive_api.upload_recording(
+                self.drive, FakeZoom(SOURCE), self.rec, self.folder, 1
+            )
+        self.assertTrue(result["existing"])
+        self.assertFalse(result["created"])
+        self.assertEqual(result["id"], "VID")
+
+    def test_existing_file_in_wrong_folder_is_rejected(self):
+        wrong = {
+            "id": "VID",
+            "name": self.drive.metadata["name"],
+            "webViewLink": self.drive.metadata["webViewLink"],
+            "size": str(len(SOURCE)),
+            "parents": ["another-folder"],
+        }
+        with patch.object(drive_api, "find_file", return_value=wrong):
+            with self.assertRaisesRegex(RuntimeError, "not verified in destination"):
+                drive_api.upload_recording(
+                    self.drive, FakeZoom(SOURCE), self.rec, self.folder, 1
+                )
     def test_429_when_previous_chunk_was_not_accepted(self):
         self._assert_integrity([(429, False), (308, True), (200, True)])
 
