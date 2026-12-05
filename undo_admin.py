@@ -219,7 +219,7 @@ def _describe(e: dict) -> str:
     elif e.get("video_id"):
         parts.append(f"leave <code>{e.get('video_name')}</code> untouched (this entry does not prove the bot created it)")
     parts.append("offer this recording again on the next /run")
-    return "\\n".join(f"• {p}" for p in parts)
+    return "\n".join(f"• {p}" for p in parts)
 def _handle_undo_list(bot: "TelegramBot") -> None:
     """List recent uploads available for undo."""
     undo = UndoStore(config.UNDO_FILE)
