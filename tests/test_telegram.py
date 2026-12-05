@@ -1,28 +1,32 @@
-"""Quick connectivity test for Telegram bot."""
-import config, requests
+"""Offline tests for Telegram command parsing. This module must never call Telegram."""
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
 
-token = config.TELEGRAM_BOT_TOKEN
-chat_id = config.TELEGRAM_CHAT_ID
-print(f"Bot token: {token[:20]}...")
-print(f"Chat ID: {chat_id}")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
-r = requests.get(f"https://api.telegram.org/bot{token}/getMe", timeout=10)
-if r.status_code == 200:
-    info = r.json()["result"]
-    print(f"Bot connected: @{info['username']} ({info['first_name']})")
-else:
-    print(f"Bot error: {r.status_code} {r.text[:200]}")
+from telegram_bot import TelegramBot
 
-r2 = requests.post(
-    f"https://api.telegram.org/bot{token}/sendMessage",
-    json={
-        "chat_id": chat_id,
-        "text": "✅ <b>zoom-drive is online!</b>\nbot_runtime.py syntax is clean and all fixes are applied:\n• HTTP 308 redirect fix\n• Zoom access_token query-string fix\n• Dynamic session auto-detection\n• Telegram inline-keyboard approval flow\n\nReady to run <code>python bot_runtime.py --days 30</code>",
-        "parse_mode": "HTML",
-    },
-    timeout=10,
-)
-if r2.status_code == 200:
-    print("Telegram test message sent successfully!")
-else:
-    print(f"Send error: {r2.status_code} {r2.text[:200]}")
+
+def _bot():
+    bot = TelegramBot.__new__(TelegramBot)
+    bot.chat_id = "42"
+    bot.answer_callback = MagicMock()
+    return bot
+
+
+def test_reset_confirmation_callbacks_are_local():
+    bot = _bot()
+    yes = {"callback_query": {"id": "c1", "from": {"id": "42"}, "data": "resetyes:confirm"}}
+    no = {"callback_query": {"id": "c2", "from": {"id": "42"}, "data": "resetno:confirm"}}
+    assert bot._interpret(yes) == ("reset_yes", "confirm")
+    assert bot._interpret(no) == ("reset_no", "confirm")
+
+
+def test_undo_callbacks_are_local():
+    bot = _bot()
+    ask = {"callback_query": {"id": "c3", "from": {"id": "42"}, "data": "undo:abc"}}
+    yes = {"callback_query": {"id": "c4", "from": {"id": "42"}, "data": "undoyes:abc"}}
+    assert bot._interpret(ask) == ("undo_ask", "abc")
+    assert bot._interpret(yes) == ("undo_yes", "abc")
