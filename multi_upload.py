@@ -261,6 +261,9 @@ def _handle_multi_upload(bot: "TelegramBot") -> None:
     state_store = StateStore(config.STATE_FILE)
     undo = UndoStore(config.UNDO_FILE)
     zoom = ZoomClient()
+    state_store.set_expected_grades(
+        rec.key, [config.FOLDERS[key]["code"] for key in selected_folders]
+    )
     uploaded = failed = 0
     for folder_key in selected_folders:
         if _shutdown_requested:
