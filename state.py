@@ -52,14 +52,14 @@ class StateStore:
         entry = self._data.get(key)
         if not isinstance(entry, dict):
             return False
-        if entry.get("status") == "uploaded":
-            return True
         destinations = entry.get("_destinations")
         if isinstance(destinations, dict) and destinations:
             return all(
                 isinstance(value, dict) and value.get("status") == "verified"
                 for value in destinations.values()
             )
+        if entry.get("status") == "uploaded":
+            return True
         return entry.get("status") == "skipped" and config.REMEMBER_SKIPPED
 
     def mark(self, key: str, status: str, **info) -> None:
