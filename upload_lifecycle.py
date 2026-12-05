@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import config
 from typing import Any
 
 from drive_api import upload_recording
@@ -31,7 +32,7 @@ def complete_destination(
             )
             return True
 
-        if shutdown_requested:
+        if bool(shutdown_requested() if callable(shutdown_requested) else shutdown_requested):
             raise UploadLifecycleError("Upload interrupted before starting due to shutdown.")
 
         drive_id = prior.get("drive_file_id")
@@ -144,7 +145,7 @@ def complete_destination(
                 "state_destination": dest_key,
                 "topic": rec.topic,
                 "folder_key": next(
-                    (key for key, value in __import__("config").FOLDERS.items()
+                    (key for key, value in config.FOLDERS.items()
                      if value.get("code") == destination["grade"]), None
                 ),
                 "folder_name": folder["name"],
