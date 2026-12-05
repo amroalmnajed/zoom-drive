@@ -92,6 +92,18 @@ class FakeDrive:
         self.delete_calls.append(kwargs)
         return FakeRequest({})
 
+class TestUndoStoreIdempotency(unittest.TestCase):
+    def test_retry_reuses_active_entry_but_new_cycle_gets_new_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = UndoStore(Path(directory) / "undo.json")
+            first = store.add({"idempotency_key": "rec:G9:P1:FILE1", "video_id": "FILE1"})
+            retry = store.add({"idempotency_key": "rec:G9:P1:FILE1", "video_id": "FILE1", "docx_updated": True})
+            self.assertEqual(first, retry)
+            self.assertEqual(len(store.recent()), 1)
+            store.mark_undone(first)
+            next_cycle = store.add({"idempotency_key": "rec:G9:P1:FILE1", "video_id": "FILE1"})
+            self.assertNotEqual(first, next_cycle)
+
 
 class TestRouting(unittest.TestCase):
     def setUp(self):
