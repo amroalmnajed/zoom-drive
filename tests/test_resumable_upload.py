@@ -55,7 +55,17 @@ class FakeCreds:
     valid = True
     expired = False
     token = "mock-token"
-    refresh_token = None
+    refresh_token = "mock-refresh-token"
+
+    def __init__(self):
+        self.refresh_count = 0
+
+    def refresh(self, _request):
+        self.refresh_count += 1
+        self.token = "refreshed-token"
+
+    def to_json(self):
+        return "{}"
 
 
 class FakeDrive:
@@ -84,10 +94,12 @@ class SimulatedResumableSession:
         self.remote = bytearray()
         self.data_attempts = 0
         self.completed = False
+        self.query_ranges = []
 
     def put(self, _url, headers=None, data=None, **_kwargs):
         headers = headers or {}
         if headers.get("Content-Range", "").startswith("bytes */"):
+            self.query_ranges.append(headers["Content-Range"])
             if self.completed:
                 return FakeResponse(200, payload={"id": "VID"})
             if self.remote:
@@ -183,6 +195,20 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         zoom, _server = self._assert_integrity([("timeout", True), (200, True)])
         self.assertIn(4, zoom.starts)
 
+    def test_401_refreshes_drive_credentials_and_resumes(self):
+        zoom = FakeZoom(SOURCE)
+        server = SimulatedResumableSession(len(SOURCE), [(401, False), (200, True)])
+        creds = FakeCreds()
+        with patch.object(drive_api, "find_file", return_value=None), \\
+             patch.object(drive_api, "_load_google_credentials", return_value=creds), \\
+             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \\
+             patch.object(drive_api, "backoff_sleep", return_value=None), \\
+             patch.object(drive_api.requests, "put", side_effect=server.put):
+            result = drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
+        self.assertEqual(server.remote, SOURCE)
+        self.assertEqual(creds.refresh_count, 1)
+        self.assertTrue(result["created"])
+        self.assertIn("bytes */8", server.query_ranges)
     def test_retry_exhaustion_stops_without_claiming_success(self):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(429, False)] * 10)
