@@ -54,6 +54,11 @@ class StateStore:
             return False
         destinations = entry.get("_destinations")
         expected = entry.get("_expected_grades", [])
+        if isinstance(destinations, dict) and any(
+            not isinstance(value, dict) or value.get("status") != "verified"
+            for value in destinations.values()
+        ):
+            return False
         if expected:
             verified_grades = {
                 str(name).split(":", 1)[0].upper()
@@ -87,9 +92,12 @@ class StateStore:
         entry = self._data.setdefault(key, {})
         if not isinstance(entry, dict):
             raise ValueError(f"Invalid state entry for recording {key!r}")
+        existing = entry.get("_expected_grades", [])
+        if not isinstance(existing, list):
+            raise ValueError(f"Invalid expected Grade list for recording {key!r}")
         if not isinstance(grades, list) or not grades:
             raise ValueError("At least one expected Grade is required.")
-        entry["_expected_grades"] = sorted({str(value).upper() for value in grades if value})
+        entry["_expected_grades"] = sorted({str(value).upper() for value in existing + grades if value})
         entry["at"] = self._now()
         self._save()
 
