@@ -327,6 +327,40 @@ def _query_resume_offset(upload_uri: str) -> int:
     raise RuntimeError(f"Unexpected status querying resume offset: {resp.status_code}")
 
 
+def _recover_completed_upload(drive, folder_id: str, name: str, response_data: Optional[dict] = None,
+                              expected_size: Optional[int] = None) -> dict:
+    """Retrieve and validate completed file metadata; never infer success from a missing response."""
+    metadata = None
+    file_id = response_data.get("id") if isinstance(response_data, dict) else None
+    if file_id:
+        metadata = drive.files().get(
+            fileId=file_id, fields="id,name,size,webViewLink,trashed,parents",
+            supportsAllDrives=True,
+        ).execute(num_retries=3)
+    else:
+        found = find_file(drive, folder_id, name)
+        if found and found.get("id"):
+            metadata = drive.files().get(
+                fileId=found["id"], fields="id,name,size,webViewLink,trashed,parents",
+                supportsAllDrives=True,
+            ).execute(num_retries=3)
+    if not metadata or not metadata.get("id"):
+        raise RuntimeError(
+            f"Drive upload session completed, but file metadata for {name!r} could not be recovered; completion remains unknown."
+        )
+    if metadata.get("trashed"):
+        raise RuntimeError(f"Drive reports completed file {metadata['id']} is trashed.")
+    if metadata.get("name") and metadata["name"] != name:
+        raise RuntimeError(f"Drive returned unexpected completed file name {metadata['name']!r}.")
+    parents = metadata.get("parents") or []
+    if parents and folder_id not in parents:
+        raise RuntimeError(f"Completed file {metadata['id']} is not in the requested destination folder.")
+    if expected_size is not None and metadata.get("size") is not None and int(metadata["size"]) != int(expected_size):
+        raise RuntimeError(
+            f"Completed file size mismatch for {metadata['id']}: expected {expected_size}, got {metadata['size']}."
+        )
+    return {**metadata, "existing": False, "created": True}
+
 def upload_recording(
     drive,
     zoom: ZoomClient,
@@ -334,7 +368,7 @@ def upload_recording(
     folder: dict,
     session_num: int,
     bot: Optional["TelegramBot"] = None,
-    shutdown_requested: bool = False,
+    shutdown_requested=False,
 ) -> Optional[dict]:
     """
     Stream a Zoom recording directly into Google Drive using a pure-requests
@@ -353,7 +387,7 @@ def upload_recording(
         print(f"  = Already in Drive folder as {name!r}; not uploading again.")
         # Hand the existing file back (flagged) so the docx link can still be
         # added, e.g. when a previous run uploaded fine but the docx step failed.
-        return {**existing, "existing": True}
+        return {**existing, "existing": True, "created": False}
 
     size = rec.file_size or zoom.get_content_length(rec.download_url)
     if size <= 0:
