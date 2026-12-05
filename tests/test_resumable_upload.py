@@ -266,7 +266,7 @@ class TestResumableUploadIntegrity(unittest.TestCase):
              patch.object(drive_api, "backoff_sleep", return_value=None), \
              patch.object(drive_api.requests, "put", side_effect=server.put):
             with self.assertRaisesRegex(RuntimeError, "server offset 8/8"):
-                drive_api.upload_recording(self.drive, FakeZoom(SOURCE), self.rec, self.folder, 1)
+                drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
         self.assertEqual(bytes(server.remote), SOURCE)
         self.assertIn("bytes */8", server.query_ranges)
         self.assertIn("Bearer mock-token", server.query_auth)
