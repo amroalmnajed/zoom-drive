@@ -175,13 +175,14 @@ class TestMultiRecordingSelection(unittest.TestCase):
         first_key = next(iter(config.FOLDERS))
         self.bot._multi_state["selected_folders"].add(first_key)
         with patch.object(multi_upload, "ZoomClient", return_value=self.zoom), \
-             patch.object(multi_upload, "get_next_session_number", return_value=9), \
-             patch.object(multi_upload, "upload_recording") as upload:
+             patch.object(multi_upload, "get_drive_service") as get_drive, \
+             patch.object(multi_upload, "complete_destination") as complete:
             multi_upload._handle_multi_upload(self.bot)
+        get_drive.assert_not_called()
+        complete.assert_not_called()
         self.assertIsNone(self.bot._multi_state)
         dry_texts = [t for t, _ in self.bot.sent if "[dry-run]" in t]
         self.assertTrue(dry_texts)
-        upload.assert_not_called()
 
     def test_upload_before_recording_selection_is_blocked(self):
         with patch.object(multi_upload, "ZoomClient", return_value=self.zoom):
