@@ -241,7 +241,8 @@ def _handle_undo_ask(bot: "TelegramBot", entry_id: str) -> None:
     bot.send_message(
         f"⚠️ <b>Undo S{e['session']} ({e['folder_name']})?</b>\n\nThis will:\n{_describe(e)}",
         reply_markup={"inline_keyboard": [[
-            {"text": "✅ Yes, undo", "callback_data": f"undoyes:{entry_id}"},
+            {"text": "⚠️ YES, PERMANENTLY DELETE VIDEO" if config.UNDO_DELETE_PERMANENTLY else "✅ Yes, undo (move owned video to Bin)",
+             "callback_data": f"undoyes:{entry_id}"},
             {"text": "✖ Cancel", "callback_data": f"undono:{entry_id}"}]]},
     )
 
@@ -253,7 +254,9 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
     if not e or e.get("undone"):
         bot.send_message("ℹ️ That upload was already undone (or is no longer on record).")
         return
-    folder = config.FOLDERS[e["folder_key"]]
+    folder = dict(config.FOLDERS[e["folder_key"]])
+    if e.get("destination_folder_id"):
+        folder["id"] = e["destination_folder_id"]
     try:
         drive = get_drive_service(folder)
     except Exception as exc:
@@ -273,7 +276,8 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
             log.error("Undo docx failed: %s", exc)
             lines.append(f"⚠️ Docx revert failed: {exc}")
 
-    if e.get("video_uploaded") and e.get("video_id"):
+    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
+    if owns_video and e.get("video_id"):
         try:
             if config.UNDO_DELETE_PERMANENTLY:
                 drive.files().delete(fileId=e["video_id"], supportsAllDrives=True).execute()
@@ -296,7 +300,11 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
             lines.append(f"⚠️ Could not remove the video: {exc}")
 
     if ok:
-        StateStore(config.STATE_FILE).forget(e["rec_key"])
+        state = StateStore(config.STATE_FILE)
+        if e.get("state_destination"):
+            state.forget_destination(e["rec_key"], e["state_destination"])
+        else:
+            state.forget(e["rec_key"])
         store.mark_undone(entry_id)
         lines.append("🔁 The recording will be offered again on the next /run.")
     else:
