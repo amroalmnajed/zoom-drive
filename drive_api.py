@@ -95,16 +95,20 @@ def get_drive_service(folder: Optional[dict] = None):
     return build("drive", "v3", http=http, cache_discovery=False)
 
 def preflight_check_folders(drive) -> None:
-    for key, folder in config.FOLDERS.items():
-        try:
-            meta = drive.files().get(
-                fileId=folder["id"], fields="id,name,mimeType,trashed", supportsAllDrives=True
-            ).execute(num_retries=3)
-            if meta.get("mimeType") != "application/vnd.google-apps.folder" or meta.get("trashed"):
-                print(f"  ! Folder {key} ({folder['name']}): ID is not a live folder.")
-        except HttpError as exc:
-            print(f"  ! Folder {key} ({folder['name']}): cannot access it (HTTP {exc.resp.status}).")
-
+    """Check only explicit Grade/Part folders; never infer Grade roots from legacy IDs."""
+    for grade, parts in config.PART_ROUTING.items():
+        for part_number, destination in parts.items():
+            folder_id = destination.get("folder_id") if isinstance(destination, dict) else None
+            if not folder_id:
+                continue
+            try:
+                meta = drive.files().get(
+                    fileId=folder_id, fields="id,name,mimeType,trashed", supportsAllDrives=True
+                ).execute(num_retries=3)
+                if meta.get("mimeType") != "application/vnd.google-apps.folder" or meta.get("trashed"):
+                    print(f"  ! {grade} Part {part_number}: configured ID is not a live Drive folder.")
+            except HttpError as exc:
+                print(f"  ! {grade} Part {part_number}: cannot access configured folder (HTTP {exc.resp.status}).")
 def create_folder_if_missing(drive, parent_id: str, folder_name: str) -> str:
     """Create a folder in Drive if it doesn't exist.
     
