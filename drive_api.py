@@ -497,6 +497,10 @@ def upload_recording(
         nonlocal offset, failures
         while True:
             try:
+                if creds.expired or not creds.token:
+                    creds.refresh(GoogleAuthRequest())
+                    token_path.parent.mkdir(parents=True, exist_ok=True)
+                    token_path.write_text(creds.to_json(), encoding="utf-8")
                 confirmed = _query_resume_offset(upload_uri, size, creds.token)
                 if confirmed == -1:
                     return _recover_completed_upload(drive, folder_id, name, expected_size=size)
@@ -507,6 +511,14 @@ def upload_recording(
                 _zoom_stream_at(offset)
                 return None
             except Exception as exc:
+                if "HTTP 401" in str(exc) and creds.refresh_token:
+                    try:
+                        creds.refresh(GoogleAuthRequest())
+                        token_path.parent.mkdir(parents=True, exist_ok=True)
+                        token_path.write_text(creds.to_json(), encoding="utf-8")
+                        continue
+                    except Exception as refresh_exc:
+                        exc = refresh_exc
                 failures += 1
                 if failures > config.MAX_RETRIES:
                     raise RuntimeError(
