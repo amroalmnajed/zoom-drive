@@ -42,12 +42,21 @@ def complete_destination(
         }:
             metadata = drive.files().get(
                 fileId=drive_id,
-                fields="id,name,size,webViewLink,trashed",
+                fields="id,name,size,webViewLink,trashed,parents",
                 supportsAllDrives=True,
             ).execute()
             if not metadata.get("id") or metadata.get("trashed"):
                 raise UploadLifecycleError(
                     f"Previously uploaded Drive file {drive_id} is missing or trashed; refusing a duplicate upload."
+                )
+            if metadata.get("name") and metadata["name"] != filename:
+                raise UploadLifecycleError(
+                    f"Previously uploaded Drive file {drive_id} has an unexpected filename; refusing index modification."
+                )
+            parents = metadata.get("parents") or []
+            if parents and folder["id"] not in parents:
+                raise UploadLifecycleError(
+                    f"Previously uploaded Drive file {drive_id} is not in the configured Part folder."
                 )
             result = {
                 **metadata,
