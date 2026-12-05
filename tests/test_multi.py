@@ -126,7 +126,8 @@ class TestMultiRecordingSelection(unittest.TestCase):
             "G10": {"1": {"folder_id": "g10p1", "index_file_id": "g10doc1"}},
         }
         self.addCleanup(setattr, config, "PART_ROUTING", original_part_routing)
-        tmp = tempfile.TemporaryDirectory()        self.addCleanup(tmp.cleanup)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         config.STATE_FILE = Path(tmp.name) / "processed.json"
         config.UNDO_FILE = Path(tmp.name) / "undo.json"
 
