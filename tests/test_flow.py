@@ -101,13 +101,14 @@ info = docx_updater.update_docx_in_drive(drive, "F", rec, URL, 43, index_file_id
 assert info["status"] == "updated", info
 assert docx.Document(io.BytesIO(drive.docx)).tables[0].rows[2].cells[4]._tc.xml.count("1155CC") == 1
 print("drive wrapper: updated + uploaded OK")
-assert docx_updater.update_docx_in_drive(drive, "F", rec, URL+"2", 43)["status"] == "already_linked"
+assert docx_updater.update_docx_in_drive(drive, "F", rec, URL+"2", 43, index_file_id="DOCX1")["status"] == "conflict"
 
 # register undo entry + state exactly as the pipeline does
 state = StateStore(config.STATE_FILE); state.mark("rec-1", "uploaded", topic="t")
 store = UndoStore(config.UNDO_FILE)
 eid = store.add({"rec_key":"rec-1","topic":"t","folder_key":"1","folder_name":"IGCSE","session":43,
-                 "video_name":"GMT20261010_G10_S43.mp4","video_id":"VID","video_uploaded":True,\n                 "video_owned":True,"ownership":"created_by_this_operation","link":URL,
+                 "video_name":"GMT20261010_G10_S43.mp4","video_id":"VID","video_uploaded":True,
+                 "video_owned":True,"ownership":"created_by_this_operation","link":URL,
                  "docx_id":"DOCX1","docx_name":"G10_Revision.docx","docx_updated":True,
                  "original_cell_xml": info["original_cell_xml"]})
 
