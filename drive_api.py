@@ -314,11 +314,11 @@ def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, desc
     return location
 
 
-def _query_resume_offset(upload_uri: str, total_size: int) -> int:
+def _query_resume_offset(upload_uri: str, total_size: int, access_token: str) -> int:
     """Ask Drive how many bytes it has acknowledged after an ambiguous chunk response."""
     resp = requests.put(
         upload_uri,
-        headers={"Content-Range": f"bytes */{total_size}", "Content-Length": "0"},
+        headers={"Authorization": f"Bearer {access_token}", "Content-Range": f"bytes */{total_size}", "Content-Length": "0"},
         timeout=30,
     )
     if resp.status_code == 308:
@@ -485,7 +485,7 @@ def upload_recording(
         nonlocal offset, failures
         while True:
             try:
-                confirmed = _query_resume_offset(upload_uri, size)
+                confirmed = _query_resume_offset(upload_uri, size, creds.token)
                 if confirmed == -1:
                     return _recover_completed_upload(drive, folder_id, name, expected_size=size)
                 if confirmed < 0 or confirmed > size:
