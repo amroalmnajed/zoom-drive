@@ -87,11 +87,9 @@ class StateStore:
         entry = self._data.setdefault(key, {})
         if not isinstance(entry, dict):
             raise ValueError(f"Invalid state entry for recording {key!r}")
-        existing = entry.get("_expected_grades", [])
-        if not isinstance(existing, list):
-            raise ValueError(f"Invalid expected Grade list for recording {key!r}")
-        merged = sorted({str(value).upper() for value in existing + grades if value})
-        entry["_expected_grades"] = merged
+        if not isinstance(grades, list) or not grades:
+            raise ValueError("At least one expected Grade is required.")
+        entry["_expected_grades"] = sorted({str(value).upper() for value in grades if value})
         entry["at"] = self._now()
         self._save()
 
