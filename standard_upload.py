@@ -56,6 +56,12 @@ def categorize(title: str) -> tuple[str, Optional[str]]:
     Returns:
         Tuple of (folder_key, matched_keyword) or (DEFAULT_FOLDER_KEY, None)
     """
+    # Explicit Grade identifiers outrank generic course/topic words such as 'Pre-'.
+    for grade in ("G10", "G9"):
+        if re.search(r"(?<![A-Z0-9])" + grade + r"(?![A-Z0-9])", title, re.IGNORECASE):
+            key = next((k for k, value in config.FOLDERS.items() if value.get("code") == grade), None)
+            if key is not None:
+                return key, grade
     for key, kw, pattern in _RULES:
         if pattern.search(title):
             return key, kw
