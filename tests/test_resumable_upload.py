@@ -126,6 +126,8 @@ class SimulatedResumableSession:
         if status == 200:
             self.completed = True
             return FakeResponse(200, payload={"id": "VID"})
+        if status == 308 and self.remote:
+            return FakeResponse(308, headers={"Range": f"bytes=0-{len(self.remote) - 1}"})
         return FakeResponse(status)
 
 
@@ -253,6 +255,22 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(creds.refresh_count, 1)
         self.assertTrue(result["created"])
         self.assertIn("Bearer refreshed-token", server.query_auth)
+    def test_final_308_reconciles_offset_with_size_and_token(self):
+        """A terminal 308 is queried with auth and must not be treated as complete."""
+        zoom = FakeZoom(SOURCE)
+        server = SimulatedResumableSession(len(SOURCE), [(308, True), (308, True)])
+        creds = FakeCreds()
+        with patch.object(drive_api, "find_file", return_value=None), \
+             patch.object(drive_api, "_load_google_credentials", return_value=creds), \
+             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \
+             patch.object(drive_api, "backoff_sleep", return_value=None), \
+             patch.object(drive_api.requests, "put", side_effect=server.put):
+            with self.assertRaisesRegex(RuntimeError, "server offset 8/8"):
+                drive_api.upload_recording(self.drive, FakeZoom(SOURCE), self.rec, self.folder, 1)
+        self.assertEqual(bytes(server.remote), SOURCE)
+        self.assertIn("bytes */8", server.query_ranges)
+        self.assertIn("Bearer mock-token", server.query_auth)
+
     def test_retry_exhaustion_stops_without_claiming_success(self):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(429, False)] * 10)
