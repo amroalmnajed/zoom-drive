@@ -171,7 +171,20 @@ class StateStore:
             self._save()
 
     def forget(self, key: str) -> None:
-        """Legacy whole-recording forget; retained for old Undo entries."""
-        if key in self._data:
-            del self._data[key]
+        """Forget legacy status without deleting newer per-destination state."""
+        entry = self._data.get(key)
+        if not isinstance(entry, dict):
+            return
+        destinations = entry.get("_destinations")
+        if isinstance(destinations, dict) and destinations:
+            # A legacy Undo item does not identify a specific Part; preserve
+            # all newer destinations and only clear the legacy completion flag.
+            entry.pop("status", None)
+            entry.pop("at", None)
+            entry.pop("folder", None)
+            entry["status"] = "partial"
+            entry["at"] = self._now()
             self._save()
+            return
+        self._data.pop(key, None)
+        self._save()
