@@ -3,65 +3,122 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+
 import config
 
 log = logging.getLogger("zoom_to_drive")
 
+
 class StateStore:
-    """Manages persistence of processed recording state."""
+    """Atomic recording state store with backward-compatible destination records."""
 
     def __init__(self, path: Path) -> None:
-        """Initialize state store from file.
-
-        Args:
-            path: Path to the state JSON file
-        """
         self.path = path
         self._data: dict[str, dict] = {}
         if path.exists():
             try:
-                self._data = json.loads(path.read_text(encoding="utf-8"))
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._data = loaded
+                else:
+                    log.error("State file %s is not a JSON object; refusing to overwrite it.", path)
+                    raise ValueError("processed state must be a JSON object")
             except (json.JSONDecodeError, OSError) as exc:
-                log.warning("Could not read %s (%s); starting empty.", path, exc)
+                log.error("Could not read %s (%s); refusing unsafe empty-state writes.", path, exc)
+                raise
 
-    def should_hide(self, key: str) -> bool:
-        """Check if a recording should be hidden from future runs.
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).isoformat()
 
-        Args:
-            key: Recording key to check
-
-        Returns:
-            True if recording was uploaded or (skipped and REMEMBER_SKIPPED is True)
-        """
-        entry = self._data.get(key)
-        if not entry:
-            return False
-        if entry.get("status") == "uploaded":
-            return True
-        return entry.get("status") == "skipped" and config.REMEMBER_SKIPPED
-
-    def mark(self, key: str, status: str, **info) -> None:
-        """Mark a recording with a status and additional metadata.
-
-        Args:
-            key: Recording key to mark
-            status: Status string (e.g., "uploaded", "skipped", "failed")
-            **info: Additional metadata to store
-        """
-        self._data[key] = {"status": status, "at": datetime.now(timezone.utc).isoformat(), **info}
-        tmp = self.path.with_suffix(".tmp")
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
 
+    def get(self, key: str) -> dict | None:
+        entry = self._data.get(key)
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def get_destination(self, key: str, destination_key: str) -> dict | None:
+        entry = self._data.get(key, {})
+        destinations = entry.get("_destinations", {}) if isinstance(entry, dict) else {}
+        dest = destinations.get(destination_key) if isinstance(destinations, dict) else None
+        return dict(dest) if isinstance(dest, dict) else None
+
+    def should_hide(self, key: str) -> bool:
+        """Hide legacy completed entries or recordings whose known destinations are all verified."""
+        entry = self._data.get(key)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("status") == "uploaded":
+            return True
+        destinations = entry.get("_destinations")
+        if isinstance(destinations, dict) and destinations:
+            return all(
+                isinstance(value, dict) and value.get("status") == "verified"
+                for value in destinations.values()
+            )
+        return entry.get("status") == "skipped" and config.REMEMBER_SKIPPED
+
+    def mark(self, key: str, status: str, **info) -> None:
+        previous = self._data.get(key, {})
+        # Keep destination lifecycle records when legacy callers update top-level state.
+        destinations = previous.get("_destinations", {}) if isinstance(previous, dict) else {}
+        self._data[key] = {
+            **(previous if isinstance(previous, dict) else {}),
+            "status": status, "at": self._now(), **info,
+        }
+        if destinations:
+            self._data[key]["_destinations"] = destinations
+        self._save()
+
+    def mark_destination(self, key: str, destination_key: str, status: str, **info) -> None:
+        """Update one Grade/Part independently without overwriting sibling destinations."""
+        entry = self._data.setdefault(key, {})
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid state entry for recording {key!r}")
+        destinations = entry.setdefault("_destinations", {})
+        destinations[destination_key] = {
+            **destinations.get(destination_key, {}),
+            "status": status, "at": self._now(), **info,
+        }
+        states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
+        if states and all(value == "verified" for value in states):
+            entry["status"] = "uploaded"
+        elif any(value == "verified" for value in states):
+            entry["status"] = "partial"
+        elif status == "failed":
+            entry["status"] = "failed"
+        else:
+            entry["status"] = status
+        entry["at"] = self._now()
+        self._save()
+
+    def forget_destination(self, key: str, destination_key: str) -> None:
+        entry = self._data.get(key)
+        if not isinstance(entry, dict):
+            return
+        destinations = entry.get("_destinations")
+        if isinstance(destinations, dict):
+            destinations.pop(destination_key, None)
+            if not destinations:
+                entry.pop("_destinations", None)
+                entry.pop("status", None)
+                entry.pop("at", None)
+                if not entry:
+                    self._data.pop(key, None)
+            else:
+                states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
+                entry["status"] = "uploaded" if states and all(s == "verified" for s in states) else (
+                    "partial" if any(s == "verified" for s in states) else "failed"
+                )
+                entry["at"] = self._now()
+            self._save()
 
     def forget(self, key: str) -> None:
-        """Remove a recording from state so it will be offered again.
-
-        Args:
-            key: Recording key to forget
-        """
+        """Legacy whole-recording forget; retained for old Undo entries."""
         if key in self._data:
             del self._data[key]
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)
+            self._save()
