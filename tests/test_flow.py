@@ -66,7 +66,11 @@ class FakeDrive:
     def list(self, **kw): return types.SimpleNamespace(execute=lambda: {"files": [{"id": "DOCX1", "name": "Main_Revision.docx"}]})
     def get(self, fileId, **kw):
         return types.SimpleNamespace(execute=lambda: {
-            "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "id": fileId,
+            "name": "Main_Revision.docx",
+            "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "parents": ["F"],
+            "trashed": False,
         })
     def get_media(self, fileId, **kw): return types.SimpleNamespace(data=self.docx)
     def update(self, fileId, media_body=None, body=None, **kw):
