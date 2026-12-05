@@ -291,7 +291,7 @@ def bot_mode(dry_run: bool = False) -> None:
             elif cmd == "run_dry":
                 uploaded, skipped, failed = run_pipeline(bot, days, dry_run=True,
                                                           min_size=min_size, max_size=max_size,
-                                                          shutdown_requested=_shutdown_requested)
+                                                          shutdown_requested=lambda: _shutdown_requested)
                 emoji = "✅" if not failed else "⚠️"
                 bot.send_message(
                     f"{emoji} <b>Dry-run complete.</b>\n\n"
