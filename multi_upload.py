@@ -19,7 +19,7 @@ from state import StateStore
 from undo_store import UndoStore
 from zoom_api import ZoomClient
 from drive_api import get_drive_service
-from routing import next_session_for_grade, resolve_destination, destination_folder
+from routing import next_session_for_grade, retry_session_for_grade, resolve_destination, destination_folder
 from upload_lifecycle import complete_destination
 from telegram_bot import TelegramBot
 from error_handler import format_error_notification, log_error_with_traceback
@@ -216,8 +216,10 @@ def _multi_upload_one_folder(bot, rec, folder_key, dry_run, state_store, undo, z
         except Exception as exc:
             bot.send_message(f"❌ <b>Google Drive auth failed for {grade_folder['name']}:</b> {exc}")
             return False
-    auto_s = 1 if dry_run else next_session_for_grade(drive, grade_folder["code"])
-    session_num = bot.get_session_number(rec, grade_folder, auto_s)
+    session_num = retry_session_for_grade(state_store, rec.key, grade_folder["code"])
+    if session_num is None:
+        auto_s = 1 if dry_run else next_session_for_grade(drive, grade_folder["code"])
+        session_num = bot.get_session_number(rec, grade_folder, auto_s)
     destination = resolve_destination(grade_folder["code"], session_num)
     part_folder = destination_folder(grade_folder, destination)
     final_name = build_drive_filename(rec, grade_folder.get("code", "Course"), session_num)
