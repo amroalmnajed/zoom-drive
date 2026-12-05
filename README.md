@@ -250,7 +250,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
 
 #### Method 1: Render Blueprint (Easiest — 1-Click)
 
-1. **Push your code to GitHub** (including [`render.yaml`](file:///C:/Users/lenovo/Desktop/zoom-drive/render.yaml)).
+1. **Push your code to GitHub**, including `render.yaml`.
 2. Log into the [Render Dashboard](https://dashboard.render.com).
 3. Click **New +** → **Blueprint**.
 4. Connect your GitHub repository.
