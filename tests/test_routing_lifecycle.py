@@ -176,10 +176,21 @@ class TestRouting(unittest.TestCase):
             "2": {"folder_id": "part-two", "index_file_id": "idx-two"},
         }
         drive = ListingDrive(pages={
-            ("part-one", None): {"files": [{"id": "a", "name": "GMT_G9_S5.mp4"}]},
-            ("part-two", None): {"files": [{"id": "b", "name": "GMT_G9_S5.mp4"}]},
+            ("part-one", None): {"files": []},
+            ("part-two", None): {"files": [
+                {"id": "a", "name": "GMT_G9_S5.mp4"},
+                {"id": "b", "name": "GMT_G9_S5.mp4"},
+            ]},
         })
         with self.assertRaisesRegex(RoutingConfigurationError, "Duplicate destination"):
+            next_session_for_grade(drive, "G9")
+
+    def test_recording_in_wrong_part_is_rejected(self):
+        drive = ListingDrive(pages={
+            ("part-one", None): {"files": [{"id": "a", "name": "GMT_G9_S5.mp4"}]},
+            ("part-two", None): {"files": []},
+        })
+        with self.assertRaisesRegex(RoutingConfigurationError, "cumulative numbering assigns it to Part 2"):
             next_session_for_grade(drive, "G9")
 
 
