@@ -54,9 +54,13 @@ def complete_destination(
                     f"Previously uploaded Drive file {drive_id} has an unexpected filename; refusing index modification."
                 )
             parents = metadata.get("parents") or []
-            if parents and folder["id"] not in parents:
+            if folder["id"] not in parents:
                 raise UploadLifecycleError(
-                    f"Previously uploaded Drive file {drive_id} is not in the configured Part folder."
+                    f"Previously uploaded Drive file {drive_id} is not verified in the configured Part folder."
+                )
+            if rec.file_size and metadata.get("size") and int(metadata["size"]) != int(rec.file_size):
+                raise UploadLifecycleError(
+                    f"Previously uploaded Drive file {drive_id} has a different size from this Zoom recording."
                 )
             result = {
                 **metadata,
