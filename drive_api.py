@@ -151,33 +151,38 @@ def drive_file_exists(drive, folder_id: str, name: str) -> Optional[str]:
     return files[0]["id"] if files else None
 
 def find_file(drive, folder_id: str, name: str) -> Optional[dict]:
-    """Like drive_file_exists but returns id, name and webViewLink."""
+    """Find one exact-name file; reject duplicate matches instead of choosing arbitrarily."""
     safe = name.replace("\\", "\\\\").replace("'", "\\'")
     query = f"name = '{safe}' and '{folder_id}' in parents and trashed = false"
     result = drive.files().list(
-        q=query, fields="files(id,name,webViewLink)", pageSize=1,
+        q=query, fields="files(id,name,webViewLink,size,parents)", pageSize=2,
         supportsAllDrives=True, includeItemsFromAllDrives=True,
     ).execute(num_retries=3)
     files = result.get("files", [])
+    if len(files) > 1:
+        raise RuntimeError(f"Multiple Drive files named {name!r} exist in destination {folder_id}; refusing ambiguous upload.")
     return files[0] if files else None
 
 def get_next_session_number(drive, folder_id: str) -> int:
-    if not drive:
-        return 1
+    """Legacy single-folder helper with pagination and fail-closed semantics."""
+    if drive is None:
+        raise RuntimeError("Google Drive is required to determine the next Session number.")
     query = f"'{folder_id}' in parents and trashed = false"
-    try:
+    numbers = []
+    page_token = None
+    while True:
         result = drive.files().list(
-            q=query, fields="files(name)", pageSize=1000, supportsAllDrives=True, includeItemsFromAllDrives=True
+            q=query, fields="nextPageToken,files(name)", pageSize=1000,
+            pageToken=page_token, supportsAllDrives=True, includeItemsFromAllDrives=True,
         ).execute(num_retries=3)
-        numbers = []
-        for f in result.get("files", []):
-            match = re.search(r"_S(\d+)\.mp4$", f.get("name", ""), re.IGNORECASE)
+        for item in result.get("files", []):
+            match = re.search(r"_S(\\d+)\\.mp4$", item.get("name", ""), re.IGNORECASE)
             if match:
                 numbers.append(int(match.group(1)))
-        return max(numbers, default=0) + 1
-    except Exception:
-        return 1
-
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+    return max(numbers, default=0) + 1
 class ZoomStreamMedia(MediaUpload):
     def __init__(self, zoom: ZoomClient, url: str, size: int, chunksize: int, mimetype: str = "video/mp4"):
         self._zoom = zoom
