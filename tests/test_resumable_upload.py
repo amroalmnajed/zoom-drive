@@ -270,6 +270,7 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(bytes(server.remote), SOURCE)
         self.assertIn("bytes */8", server.query_ranges)
         self.assertIn("Bearer mock-token", server.query_auth)
+        self.assertEqual(zoom.starts, [0])  # no new Zoom Range request at EOF
 
     def test_retry_exhaustion_stops_without_claiming_success(self):
         zoom = FakeZoom(SOURCE)
