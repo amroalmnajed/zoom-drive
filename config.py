@@ -188,8 +188,9 @@ ZOOM_RATE_LIMIT = float(os.getenv("ZOOM_RATE_LIMIT", "10"))
 # If False, they are shown again until uploaded (until they leave the lookback window).
 REMEMBER_SKIPPED = True
 
-# Use DATA_DIR env var if set, else /app/data if available (Railway/Render persistent volume), else local
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app/data").exists() else BASE_DIR))
+# State persistence is explicit: a directory existing inside a container is NOT a persistent volume.
+# Set DATA_DIR to a mounted durable path (for example /app/data) only after attaching storage.
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR)))
 # Ensure DATA_DIR exists
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 STATE_FILE = DATA_DIR / "processed.json"
