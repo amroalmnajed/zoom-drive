@@ -187,6 +187,10 @@ class TestRouting(unittest.TestCase):
             next_session_for_grade(drive, "G9")
 
     def test_recording_in_wrong_part_is_rejected(self):
+        config.PART_ROUTING["G9"] = {
+            "1": {"folder_id": "part-one", "index_file_id": "idx-one"},
+            "2": {"folder_id": "part-two", "index_file_id": "idx-two"},
+        }
         drive = ListingDrive(pages={
             ("part-one", None): {"files": [{"id": "a", "name": "GMT_G9_S5.mp4"}]},
             ("part-two", None): {"files": []},
