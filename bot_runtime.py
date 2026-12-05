@@ -28,7 +28,7 @@ from multi_upload import (
 from undo_admin import (
     _handle_undo_list, _handle_undo_ask, _handle_undo_yes,
     _handle_status, _handle_stats, _handle_reset,
-    _handle_backup, _handle_restore_from_telegram
+    _handle_backup, _handle_restore_from_telegram, _handle_reset_yes
 )
 
 log = logging.getLogger("zoom_to_drive")
@@ -235,7 +235,7 @@ def bot_mode(dry_run: bool = False) -> None:
                     bot.send_message(f"⏰ <b>Scheduled run triggered</b> at {scheduled_time}")
                     uploaded, skipped, failed = run_pipeline(bot, config.LOOKBACK_DAYS, dry_run=dry_run,
                                                            min_size=min_size, max_size=max_size,
-                                                           shutdown_requested=_shutdown_requested)
+                                                           shutdown_requested=lambda: _shutdown_requested)
                     emoji = "✅" if not failed else "⚠️"
                     bot.send_message(
                         f"{emoji} <b>Scheduled run complete.</b>\n\n"
@@ -337,6 +337,12 @@ def bot_mode(dry_run: bool = False) -> None:
 
             elif cmd == "reset":
                 _handle_reset(bot)
+
+            elif cmd == "reset_yes":
+                _handle_reset_yes(bot)
+
+            elif cmd == "reset_no":
+                bot.send_message("👍 Cancelled — processed state was not changed.")
 
             elif cmd == "backup":
                 _handle_backup(bot)
