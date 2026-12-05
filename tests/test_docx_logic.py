@@ -85,8 +85,10 @@ def test_already_linked():
     d, t = build_main()
     link_session_in_document(d, 43, URL, OCT10)
     d = roundtrip(d)
-    r = link_session_in_document(d, 43, URL + "2", OCT10)
+    r = link_session_in_document(d, 43, URL, OCT10)
     assert r.status == "already_linked", r
+    conflict = link_session_in_document(d, 43, URL + "2", OCT10)
+    assert conflict.status == "conflict", conflict
 
 
 def test_g9_s26_second_table():
@@ -140,3 +142,16 @@ def test_revert_link():
     assert not _cell_has_link(cell_for(d, 0, 4, 4)) and cell_for(d, 0, 4, 4).text == "Link"
     assert URL not in {rel.target_ref for rel in d.part.rels.values()}
     assert revert_link_in_document(d, URL, r.original_cell_xml) == "not_found"
+
+
+def test_duplicate_session_rows_are_ambiguous():
+    """Duplicate Session rows are rejected without modifying either row."""
+    d, table = build_main()
+    duplicate = table.add_row().cells
+    duplicate[0].text = "43"
+    duplicate[1].text = "20/10/2026"
+    duplicate[4].text = "Link"
+    result = link_session_in_document(d, 43, URL, OCT10)
+    assert result.status == "ambiguous", result
+    assert not _cell_has_link(table.rows[4].cells[4])
+    assert not _cell_has_link(table.rows[-1].cells[4])
