@@ -511,7 +511,7 @@ def upload_recording(
                 _zoom_stream_at(offset)
                 return None
             except Exception as exc:
-                if "HTTP 401" in str(exc) and creds.refresh_token:
+                if "401" in str(exc) and creds.refresh_token:
                     try:
                         creds.refresh(GoogleAuthRequest())
                         token_path.parent.mkdir(parents=True, exist_ok=True)
