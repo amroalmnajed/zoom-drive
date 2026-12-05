@@ -1,0 +1,220 @@
+"""Mocked resumable-upload regression tests. No HTTP request leaves the process."""
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+
+import config
+import drive_api
+from models import Recording
+from utils import build_drive_filename
+
+
+SOURCE = b"abcdefgh"
+
+
+class FakeResponse:
+    def __init__(self, status, headers=None, payload=None):
+        self.status_code = status
+        self.headers = headers or {}
+        self._payload = payload or {}
+        self.text = ""
+
+    def json(self):
+        return self._payload
+
+    def close(self):
+        pass
+
+
+class FakeDownload:
+    def __init__(self, data, start):
+        self.raw = io.BytesIO(data[start:])
+
+    def close(self):
+        pass
+
+
+class FakeZoom:
+    def __init__(self, data):
+        self.data = data
+        self.starts = []
+
+    def open_download(self, _url, start=0):
+        self.starts.append(start)
+        return FakeDownload(self.data, start)
+
+
+class FakeCreds:
+    valid = True
+    expired = False
+    token = "mock-token"
+    refresh_token = None
+
+
+class FakeDrive:
+    def __init__(self, name, size):
+        self.metadata = {
+            "id": "VID",
+            "name": name,
+            "size": str(size),
+            "webViewLink": "https://drive.google.com/file/d/VID/view",
+            "trashed": False,
+            "parents": ["folder"],
+        }
+
+    def files(self):
+        return self
+
+    def get(self, **_kwargs):
+        return type("Request", (), {"execute": lambda _self, **kw: dict(self.metadata)})()
+
+
+class SimulatedResumableSession:
+    """Stores accepted byte ranges and responds to Drive's session-query request."""
+    def __init__(self, size, plan):
+        self.size = size
+        self.plan = list(plan)
+        self.remote = bytearray()
+        self.data_attempts = 0
+        self.completed = False
+
+    def put(self, _url, headers=None, data=None, **_kwargs):
+        headers = headers or {}
+        if headers.get("Content-Range") == "bytes */*":
+            if self.completed:
+                return FakeResponse(200, payload={"id": "VID"})
+            if self.remote:
+                return FakeResponse(308, headers={"Range": f"bytes=0-{len(self.remote) - 1}"})
+            return FakeResponse(308)
+
+        status, accepted = self.plan[self.data_attempts] if self.data_attempts < len(self.plan) else (200, True)
+        self.data_attempts += 1
+        payload = bytes(data or b"")
+        start = int(headers["Content-Range"].split()[1].split("-")[0])
+        if accepted:
+            end = start + len(payload)
+            if len(self.remote) < end:
+                self.remote.extend(b"\x00" * (end - len(self.remote)))
+            self.remote[start:end] = payload
+        if status == "timeout":
+            raise requests.Timeout("simulated timeout after request may have reached Drive")
+        if status == 200:
+            self.completed = True
+            return FakeResponse(200, payload={"id": "VID"})
+        return FakeResponse(status)
+
+
+class TestResumableUploadIntegrity(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.original_chunk = config.UPLOAD_CHUNK_SIZE
+        self.original_retries = config.MAX_RETRIES
+        config.UPLOAD_CHUNK_SIZE = 4
+        config.MAX_RETRIES = 2
+        self.addCleanup(setattr, config, "UPLOAD_CHUNK_SIZE", self.original_chunk)
+        self.addCleanup(setattr, config, "MAX_RETRIES", self.original_retries)
+        self.rec = Recording(
+            meeting_id="meeting-1",
+            meeting_uuid="uuid-1",
+            topic="G10 Chemistry",
+            host_email="host@example.com",
+            start_time=datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc),
+            duration_min=45,
+            file_id="recording-1",
+            file_size=len(SOURCE),
+            download_url="https://zoom.invalid/download",
+            recording_type="shared_screen_with_speaker_view",
+        )
+        self.folder = {
+            "id": "folder",
+            "code": "G10",
+            "token_file": Path(self.tmp.name) / "token.json",
+        }
+        self.drive = FakeDrive(
+            build_drive_filename(self.rec, "G10", 1),
+            len(SOURCE),
+        )
+
+    def _run(self, plan):
+        zoom = FakeZoom(SOURCE)
+        server = SimulatedResumableSession(len(SOURCE), plan)
+        with patch.object(drive_api, "find_file", return_value=None), \
+             patch.object(drive_api, "_load_google_credentials", return_value=FakeCreds()), \
+             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \
+             patch.object(drive_api, "backoff_sleep", return_value=None), \
+             patch.object(drive_api.requests, "put", side_effect=server.put):
+            result = drive_api.upload_recording(
+                self.drive, zoom, self.rec, self.folder, 1
+            )
+        return result, zoom, server
+
+    def _assert_integrity(self, plan):
+        result, zoom, server = self._run(plan)
+        self.assertEqual(server.remote, SOURCE)
+        self.assertEqual(result["id"], "VID")
+        self.assertTrue(result["created"])
+        self.assertEqual(result["webViewLink"], "https://drive.google.com/file/d/VID/view")
+        self.assertTrue(zoom.starts)
+        return zoom, server
+
+    def test_429_when_previous_chunk_was_not_accepted(self):
+        self._assert_integrity([(429, False), (308, True), (200, True)])
+
+    def test_429_when_server_already_accepted_previous_chunk(self):
+        zoom, _server = self._assert_integrity([(429, True), (200, True)])
+        self.assertIn(4, zoom.starts)  # stream reopened at Drive's confirmed offset
+
+    def test_5xx_when_previous_chunk_was_not_accepted(self):
+        self._assert_integrity([(503, False), (308, True), (200, True)])
+
+    def test_5xx_when_server_already_accepted_previous_chunk(self):
+        zoom, _server = self._assert_integrity([(500, True), (200, True)])
+        self.assertIn(4, zoom.starts)
+
+    def test_network_timeout_with_unknown_completion_status(self):
+        zoom, _server = self._assert_integrity([("timeout", True), (200, True)])
+        self.assertIn(4, zoom.starts)
+
+    def test_retry_exhaustion_stops_without_claiming_success(self):
+        zoom = FakeZoom(SOURCE)
+        server = SimulatedResumableSession(len(SOURCE), [(429, False)] * 10)
+        with patch.object(drive_api, "find_file", return_value=None), \
+             patch.object(drive_api, "_load_google_credentials", return_value=FakeCreds()), \
+             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \
+             patch.object(drive_api, "backoff_sleep", return_value=None), \
+             patch.object(drive_api.requests, "put", side_effect=server.put):
+            with self.assertRaisesRegex(RuntimeError, "retry limit"):
+                drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
+        self.assertEqual(server.data_attempts, config.MAX_RETRIES + 1)
+        self.assertEqual(bytes(server.remote), b"")
+
+    def test_completed_session_metadata_recovery_requires_valid_file_id(self):
+        result = drive_api._recover_completed_upload(
+            self.drive, "folder", build_drive_filename(self.rec, "G10", 1),
+            response_data={"id": "VID"}, expected_size=len(SOURCE),
+        )
+        self.assertEqual(result["id"], "VID")
+        self.assertTrue(result["created"])
+
+        class MissingDrive:
+            def files(self):
+                return self
+            def get(self, **_kwargs):
+                return type("Request", (), {"execute": lambda _self, **kw: {}})()
+        with patch.object(drive_api, "find_file", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "completion remains unknown"):
+                drive_api._recover_completed_upload(
+                    MissingDrive(), "folder", "missing.mp4", expected_size=len(SOURCE)
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
