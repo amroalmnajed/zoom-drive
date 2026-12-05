@@ -27,7 +27,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional
 
 import docx
 from docx.opc.constants import RELATIONSHIP_TYPE
@@ -382,7 +382,7 @@ def _verify_index_link(drive, file_id: str, session_num: int, url: str, when: Op
 
 
 def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session_num: int,
-                        index_file_id: Optional[str] = None) -> dict:
+                        index_file_id: Optional[str] = None, before_write: Optional[Callable[[dict], None]] = None) -> dict:
     """Update and read-back verify one explicitly configured binary DOCX index file."""
     if not web_view_link:
         return {"status": "skipped", "detail": "no link to insert"}
@@ -406,6 +406,14 @@ def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session
     result = link_session_in_document(doc, session_num, web_view_link, when)
     info = {"status": result.status, "detail": result.detail, "file_id": file_info["id"], "file_name": file_info["name"]}
     if result.status == "updated":
+        if before_write is not None:
+            # Save the exact pre-change cell before any Drive write. This permits
+            # safe Undo if the process stops after the link update.
+            before_write({
+                "file_id": index_file_id,
+                "file_name": file_info["name"],
+                "original_cell_xml": result.original_cell_xml,
+            })
         _upload(drive, index_file_id, doc)
         if not _verify_index_link(drive, index_file_id, session_num, web_view_link, when):
             raise RuntimeError(f"Index update for session {session_num} could not be verified after write.")
