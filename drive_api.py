@@ -357,8 +357,8 @@ def _recover_completed_upload(drive, folder_id: str, name: str, response_data: O
     if metadata.get("name") and metadata["name"] != name:
         raise RuntimeError(f"Drive returned unexpected completed file name {metadata['name']!r}.")
     parents = metadata.get("parents") or []
-    if parents and folder_id not in parents:
-        raise RuntimeError(f"Completed file {metadata['id']} is not in the requested destination folder.")
+    if folder_id not in parents:
+        raise RuntimeError(f"Completed file {metadata['id']} is not verified in the requested destination folder.")
     if expected_size is not None and metadata.get("size") is not None and int(metadata["size"]) != int(expected_size):
         raise RuntimeError(
             f"Completed file size mismatch for {metadata['id']}: expected {expected_size}, got {metadata['size']}."
@@ -388,11 +388,23 @@ def upload_recording(
 
     existing = find_file(drive, folder_id, name)
     if existing:
+        metadata = drive.files().get(
+            fileId=existing["id"],
+            fields="id,name,size,webViewLink,trashed,parents",
+            supportsAllDrives=True,
+        ).execute(num_retries=3)
+        if not metadata.get("id") or metadata.get("trashed"):
+            raise RuntimeError(f"Existing Drive file {existing['id']} is missing or trashed.")
+        if metadata.get("name") != name:
+            raise RuntimeError(f"Drive returned an unexpected filename for existing ID {existing['id']}.")
+        if folder_id not in (metadata.get("parents") or []):
+            raise RuntimeError(f"Existing Drive file {existing['id']} is not verified in destination {folder_id}.")
+        if rec.file_size and metadata.get("size") and int(metadata["size"]) != int(rec.file_size):
+            raise RuntimeError(
+                f"Existing file {name!r} has a different size from the Zoom recording; refusing to reuse it."
+            )
         print(f"  = Already in Drive folder as {name!r}; not uploading again.")
-        # Hand the existing file back (flagged) so the docx link can still be
-        # added, e.g. when a previous run uploaded fine but the docx step failed.
-        return {**existing, "existing": True, "created": False}
-
+        return {**metadata, "existing": True, "created": False}
     size = rec.file_size or zoom.get_content_length(rec.download_url)
     if size <= 0:
         raise ZoomError("Recording reports 0 bytes.")
