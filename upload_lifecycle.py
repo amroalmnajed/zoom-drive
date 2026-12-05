@@ -204,13 +204,16 @@ def complete_destination(
     except Exception as exc:
         # Keep Drive identity and ownership so a subsequent run retries the index, not the video.
         current = state_store.get_destination(rec.key, dest_key) or prior
+        stored_session = current.get("session_number")
+        if not isinstance(stored_session, int) or isinstance(stored_session, bool) or stored_session < 1:
+            stored_session = session_num
         state_store.mark_destination(
             rec.key, dest_key, "failed",
             topic=rec.topic, grade=destination["grade"],
             part_number=destination["part_number"],
             destination_folder_id=destination["folder_id"],
             index_file_id=destination["index_file_id"],
-            session_number=int(current.get("session_number", session_num)),
+            session_number=stored_session,
             drive_file_id=current.get("drive_file_id"),
             web_view_link=current.get("web_view_link"),
             video_owned=bool(current.get("video_owned")),
