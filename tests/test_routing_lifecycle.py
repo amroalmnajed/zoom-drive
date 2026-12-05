@@ -15,6 +15,7 @@ from routing import (
     part_for_session,
     resolve_destination,
     next_session_for_grade,
+    retry_session_for_grade,
 )
 from state import StateStore
 from undo_store import UndoStore
@@ -220,6 +221,22 @@ class TestDestinationState(unittest.TestCase):
         self.assertFalse(state.should_hide("multi-rec"))
         state.mark_destination("multi-rec", "G10:P1", "verified")
         self.assertTrue(state.should_hide("multi-rec"))
+
+    def test_incomplete_destination_resumes_stored_session_number(self):
+        state = StateStore(self.state_path)
+        state.set_expected_grades("rec", ["G10"])
+        state.mark_destination(
+            "rec", "G10:P2", "failed", session_number=17,
+            drive_file_id=None, error="interrupted after starting upload",
+        )
+        self.assertEqual(retry_session_for_grade(state, "rec", "G10"), 17)
+
+    def test_multiple_incomplete_sessions_fail_closed(self):
+        state = StateStore(self.state_path)
+        state.mark_destination("rec", "G9:P2", "failed", session_number=5)
+        state.mark_destination("rec", "G9:P3", "failed", session_number=9)
+        with self.assertRaisesRegex(RoutingConfigurationError, "Multiple incomplete G9 destinations"):
+            retry_session_for_grade(state, "rec", "G9")
 
     def test_legacy_processed_entries_remain_readable(self):
         self.state_path.write_text(json.dumps({"old-rec": {"status": "uploaded", "folder": "IGCSE"}}))
