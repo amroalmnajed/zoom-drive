@@ -199,11 +199,7 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(401, False), (200, True)])
         creds = FakeCreds()
-        with patch.object(drive_api, "find_file", return_value=None), \\
-             patch.object(drive_api, "_load_google_credentials", return_value=creds), \\
-             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \\
-             patch.object(drive_api, "backoff_sleep", return_value=None), \\
-             patch.object(drive_api.requests, "put", side_effect=server.put):
+        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
             result = drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
         self.assertEqual(server.remote, SOURCE)
         self.assertEqual(creds.refresh_count, 1)
