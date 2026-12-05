@@ -229,7 +229,7 @@ python bot_runtime.py --bot
    - Set `PART_ROUTING_JSON` using manually verified video-folder and binary DOCX index IDs for every configured Grade/Part. Do not use historical `g9`/`g10` variables as upload destinations.
 
 3. **Configure Persistent Storage** (recommended):
-   - Railway's filesystem is ephemeral - state files are lost on redeploy
+   - Railway's filesystem is ephemeral unless a Volume is attached.
    - **Add a Railway Volume** mounted to `/app/data` to persist state files:
      - Go to Railway Dashboard → Your Project → Variables
      - Scroll to "Volumes" section
@@ -306,7 +306,7 @@ Railway's filesystem is ephemeral - files are lost on each deployment. This affe
 1. **Recommended**: Add a Railway Volume mounted to `/app/data` for persistent storage
    - Navigate to Railway Dashboard → Your Project → Settings → Volumes
    - Create a new volume with mount path `/app/data`
-   - The application automatically uses this directory for state files when available
+   - Set `DATA_DIR=/app/data` only when the persistent disk is attached.
    - This ensures `processed.json` and `undo_history.json` survive redeployments
 2. **Alternative**: Use Railway's built-in database (PostgreSQL/Redis) for state persistence
 3. **Accept limitation**: State resets on each deploy (recordings may be re-processed)
