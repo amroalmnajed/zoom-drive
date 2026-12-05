@@ -110,9 +110,16 @@ def validate_env() -> int:
     print(f"  ℹ️  SCHEDULED_RUN_TIME: {config.SCHEDULED_RUN_TIME or 'Not set'}")
     
     # Check folders
-    print("\n📂 Folder Configuration:")
+    print("\n📂 Grade / Part Configuration:")
     for key, folder in config.FOLDERS.items():
-        print(f"  ℹ️  {key}: {folder['name']} (ID: {folder['id']})")
+        print(f"  ℹ️  Account {key}: {folder['name']} ({folder['code']})")
+    for grade in ("G9", "G10"):
+        for part, destination in sorted(config.PART_ROUTING.get(grade, {}).items()):
+            print(
+                f"  ℹ️  {grade} Part {part}: folder_id configured="
+                f"{bool(destination.get('folder_id'))}; index_file_id configured="
+                f"{bool(destination.get('index_file_id'))}"
+            )
     
     # Print summary
     print_section("Validation Summary")
