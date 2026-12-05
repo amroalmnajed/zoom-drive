@@ -68,7 +68,7 @@ def resolve_destination(grade: str, session_number: int) -> dict[str, Any]:
     entry = _part_map(grade).get(str(part_number))
     if not isinstance(entry, dict):
         raise RoutingConfigurationError(
-            f"{grade} S{session_number} belongs to Part {part_number}, but that Part is not configured. "
+            f"{grade} Part {part_number} is not configured for Session S{session_number}. "
             "Add its manually verified folder_id and index_file_id to PART_ROUTING_JSON. "
             "The bot will not fall back to a Grade root folder."
         )
@@ -149,15 +149,15 @@ def next_session_for_grade(drive, grade: str) -> int:
     for folder_id in folder_ids:
         page_token = None
         while True:
-            request = drive.files().list(
-                q=f"'{folder_id}' in parents and trashed = false",
-                fields="nextPageToken,files(id,name)",
-                pageSize=1000,
-                pageToken=page_token,
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            )
             try:
+                request = drive.files().list(
+                    q=f"'{folder_id}' in parents and trashed = false",
+                    fields="nextPageToken,files(id,name)",
+                    pageSize=1000,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
                 result = request.execute(num_retries=3)
             except Exception as exc:
                 raise RoutingConfigurationError(
