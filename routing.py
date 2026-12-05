@@ -102,6 +102,34 @@ def destination_folder(grade_folder: dict, destination: dict[str, Any]) -> dict[
     })
     return folder
 
+def retry_session_for_grade(state_store, recording_key: str, grade: str) -> int | None:
+    """Return the one incomplete stored Session for a Grade, never a newly allocated one."""
+    grade = str(grade).upper().strip()
+    record = state_store.get(recording_key) or {}
+    destinations = record.get("_destinations", {})
+    if not isinstance(destinations, dict):
+        raise RoutingConfigurationError(
+            f"Invalid destination state for recording {recording_key!r}; refusing a new session number."
+        )
+    pending = []
+    resumable_statuses = {"uploading", "video_uploaded", "index_pending", "index_updated", "failed"}
+    for destination_key, entry in destinations.items():
+        if not str(destination_key).upper().startswith(f"{grade}:"):
+            continue
+        if not isinstance(entry, dict) or entry.get("status") not in resumable_statuses:
+            continue
+        session_number = entry.get("session_number")
+        if isinstance(session_number, int) and not isinstance(session_number, bool) and session_number > 0:
+            pending.append(session_number)
+    unique = sorted(set(pending))
+    if len(unique) > 1:
+        raise RoutingConfigurationError(
+            f"Multiple incomplete {grade} destinations exist for recording {recording_key!r} "
+            f"(sessions {unique}); refusing to choose one automatically."
+        )
+    return unique[0] if unique else None
+
+
 def next_session_for_grade(drive, grade: str) -> int:
     """Find the next cumulative session across all configured Part folders.
 
