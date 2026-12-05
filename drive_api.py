@@ -176,7 +176,7 @@ def get_next_session_number(drive, folder_id: str) -> int:
             pageToken=page_token, supportsAllDrives=True, includeItemsFromAllDrives=True,
         ).execute(num_retries=3)
         for item in result.get("files", []):
-            match = re.search(r"_S(\\d+)\\.mp4$", item.get("name", ""), re.IGNORECASE)
+            match = re.search(r"_S(\d+)\.mp4$", item.get("name", ""), re.IGNORECASE)
             if match:
                 numbers.append(int(match.group(1)))
         page_token = result.get("nextPageToken")
