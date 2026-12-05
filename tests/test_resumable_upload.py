@@ -96,12 +96,16 @@ class SimulatedResumableSession:
         self.completed = False
         self.query_ranges = []
         self.query_auth = []
+        self.query_401_once = False
 
     def put(self, _url, headers=None, data=None, **_kwargs):
         headers = headers or {}
         if headers.get("Content-Range", "").startswith("bytes */"):
             self.query_ranges.append(headers["Content-Range"])
             self.query_auth.append(headers.get("Authorization"))
+            if self.query_401_once:
+                self.query_401_once = False
+                return FakeResponse(401)
             if self.completed:
                 return FakeResponse(200, payload={"id": "VID"})
             if self.remote:
@@ -237,6 +241,17 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(creds.refresh_count, 1)
         self.assertTrue(result["created"])
         self.assertIn("bytes */8", server.query_ranges)
+        self.assertIn("Bearer refreshed-token", server.query_auth)
+    def test_status_query_401_refreshes_before_retrying_offset_check(self):
+        zoom = FakeZoom(SOURCE)
+        server = SimulatedResumableSession(len(SOURCE), [(503, False), (308, True), (200, True)])
+        server.query_401_once = True
+        creds = FakeCreds()
+        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
+            result = drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
+        self.assertEqual(server.remote, SOURCE)
+        self.assertEqual(creds.refresh_count, 1)
+        self.assertTrue(result["created"])
         self.assertIn("Bearer refreshed-token", server.query_auth)
     def test_retry_exhaustion_stops_without_claiming_success(self):
         zoom = FakeZoom(SOURCE)
