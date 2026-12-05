@@ -38,6 +38,11 @@ def build_g10():
     return d, t
 
 
+def build_main():
+    """Shared G10 fixture for tests that exercise Session 43 and nearby rows."""
+    return build_g10()
+
+
 def build_g9():
     d = docx.Document()
     d.add_paragraph("G9 Course Records")
