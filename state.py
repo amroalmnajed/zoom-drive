@@ -118,10 +118,14 @@ class StateStore:
             for name, value in destinations.items()
             if isinstance(value, dict) and value.get("status") == "verified"
         }
+        all_destinations_verified = bool(states) and all(value == "verified" for value in states)
         if expected:
-            complete = all(str(grade).upper() in verified_grades for grade in expected)
+            complete = (
+                all_destinations_verified
+                and all(str(grade).upper() in verified_grades for grade in expected)
+            )
         else:
-            complete = bool(states) and all(value == "verified" for value in states)
+            complete = all_destinations_verified
         if complete:
             entry["status"] = "uploaded"
         elif any(value == "verified" for value in states):
@@ -154,9 +158,11 @@ class StateStore:
                     for name, value in destinations.items()
                     if isinstance(value, dict) and value.get("status") == "verified"
                 }
+                all_destinations_verified = bool(states) and all(value == "verified" for value in states)
                 complete = (
-                    all(str(grade).upper() in verified_grades for grade in expected)
-                    if expected else bool(states) and all(value == "verified" for value in states)
+                    all_destinations_verified
+                    and all(str(grade).upper() in verified_grades for grade in expected)
+                    if expected else all_destinations_verified
                 )
                 entry["status"] = "uploaded" if complete else (
                     "partial" if any(value == "verified" for value in states) else "failed"
