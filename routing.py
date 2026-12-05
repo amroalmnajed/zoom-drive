@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from typing import Any
+import logging
+import re
 
 import config
 
@@ -11,6 +13,7 @@ class RoutingConfigurationError(ValueError):
 
 
 SESSIONS_PER_PART = {"G9": 4, "G10": 10}
+log = logging.getLogger("zoom_to_drive")
 
 
 def part_for_session(grade: str, session_number: int) -> tuple[int, int]:
@@ -98,3 +101,53 @@ def destination_folder(grade_folder: dict, destination: dict[str, Any]) -> dict[
         "name": f"{grade_folder.get('name', destination['grade'])} — Part {destination['part_number']}",
     })
     return folder
+
+def next_session_for_grade(drive, grade: str) -> int:
+    """Find the next cumulative session across all configured Part folders.
+
+    Every configured folder is explicitly named; Drive listing errors are fatal.
+    A single session number found in multiple Parts is treated as an ambiguous
+    destination rather than choosing one arbitrarily.
+    """
+    if drive is None:
+        raise RoutingConfigurationError("A Google Drive connection is required to determine the next Session.")
+    folder_ids = configured_part_folder_ids(grade)
+    seen_sessions: dict[int, str] = {}
+    for folder_id in folder_ids:
+        page_token = None
+        while True:
+            request = drive.files().list(
+                q=f"'{folder_id}' in parents and trashed = false",
+                fields="nextPageToken,files(id,name)",
+                pageSize=1000,
+                pageToken=page_token,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            )
+            try:
+                result = request.execute(num_retries=3)
+            except Exception as exc:
+                raise RoutingConfigurationError(
+                    f"Could not list configured {grade} Part folder {folder_id}; "
+                    "refusing to guess Session S1 or any other number."
+                ) from exc
+            for item in result.get("files", []):
+                match = re.search(r"_S(\\d+)\\.mp4$", item.get("name", ""), re.IGNORECASE)
+                if not match:
+                    continue
+                session = int(match.group(1))
+                if session in seen_sessions and seen_sessions[session] != folder_id:
+                    raise RoutingConfigurationError(
+                        f"Duplicate destination detected for {grade} S{session} in multiple Part folders."
+                    )
+                seen_sessions[session] = folder_id
+            page_token = result.get("nextPageToken")
+            if not page_token:
+                break
+
+    if seen_sessions:
+        numbers = sorted(seen_sessions)
+        gaps = [number for number in range(numbers[0], numbers[-1] + 1) if number not in seen_sessions]
+        if gaps:
+            log.warning("Suspicious missing %s sessions in configured Drive Parts: %s", grade, gaps[:30])
+    return max(seen_sessions, default=0) + 1
