@@ -188,6 +188,16 @@ class TestDestinationState(unittest.TestCase):
         state.mark_destination("rec", "G10:P1", "verified", drive_file_id="G10FILE")
         self.assertTrue(state.should_hide("rec"))
 
+    def test_expected_grades_prevent_premature_completion(self):
+        state = StateStore(self.state_path)
+        state.set_expected_grades("multi-rec", ["G9", "G10"])
+        state.mark_destination("multi-rec", "G9:P1", "verified")
+        self.assertFalse(state.should_hide("multi-rec"))
+        state.mark_destination("multi-rec", "G10:P1", "failed")
+        self.assertFalse(state.should_hide("multi-rec"))
+        state.mark_destination("multi-rec", "G10:P1", "verified")
+        self.assertTrue(state.should_hide("multi-rec"))
+
     def test_legacy_processed_entries_remain_readable(self):
         self.state_path.write_text(json.dumps({"old-rec": {"status": "uploaded", "folder": "IGCSE"}}))
         state = StateStore(self.state_path)
