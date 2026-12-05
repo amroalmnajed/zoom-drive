@@ -303,7 +303,8 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
                 continue
 
             folder = config.FOLDERS[decision.folder_key]
-            state.set_expected_grades(rec.key, [folder["code"]])
+            if not dry_run:
+                state.set_expected_grades(rec.key, [folder["code"]])
             drive = None
             if not dry_run:
                 try:
