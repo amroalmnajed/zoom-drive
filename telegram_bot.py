@@ -345,7 +345,7 @@ class TelegramBot:
             if str(cb.get("from", {}).get("id")) != self.chat_id:
                 return None
             data = str(cb.get("data", ""))
-            for prefix, cmd in (("undoyes:", "undo_yes"), ("undono:", "undo_no"), ("undo:", "undo_ask")):
+            for prefix, cmd in (("undoyes:", "undo_yes"), ("undono:", "undo_no"), ("undo:", "undo_ask"), ("resetyes:", "reset_yes"), ("resetno:", "reset_no")):
                 if data.startswith(prefix):
                     self.answer_callback(cb["id"])
                     return cmd, data[len(prefix):]
