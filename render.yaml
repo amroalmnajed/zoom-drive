@@ -35,10 +35,8 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
-      # Google Drive Folders
-      - key: g10
-        sync: false
-      - key: g9
+      # Explicitly verified per-Grade/Part Drive folders and binary DOCX index IDs
+      - key: PART_ROUTING_JSON
         sync: false
       # Google OAuth Tokens (paste the JSON content as string)
       - key: GOOGLE_TOKEN_G10_JSON
@@ -53,4 +51,4 @@ services:
       - key: UPLOAD_CHUNK_MB
         value: "16"
       - key: UNDO_DELETE_PERMANENTLY
-        value: "1"
+        value: "0"
