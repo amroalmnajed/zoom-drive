@@ -231,6 +231,11 @@ class TestDestinationState(unittest.TestCase):
         )
         self.assertEqual(retry_session_for_grade(state, "rec", "G10"), 17)
 
+    def test_incomplete_state_with_wrong_part_key_fails_closed(self):
+        state = StateStore(self.state_path)
+        state.mark_destination("rec", "G9:P1", "failed", session_number=5)
+        with self.assertRaisesRegex(RoutingConfigurationError, "does not match destination"):
+            retry_session_for_grade(state, "rec", "G9")
     def test_multiple_incomplete_sessions_fail_closed(self):
         state = StateStore(self.state_path)
         state.mark_destination("rec", "G9:P2", "failed", session_number=5)
