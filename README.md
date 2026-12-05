@@ -226,7 +226,7 @@ python bot_runtime.py --bot
    - Go to Railway Dashboard → Variables
    - Add all environment variables from `.env`
    - For Google tokens, paste the JSON content as strings (not file paths)
-   - **Important**: Set folder IDs as `g10`, `g9`, etc.
+   - Set `PART_ROUTING_JSON` using manually verified video-folder and binary DOCX index IDs for every configured Grade/Part. Do not use historical `g9`/`g10` variables as upload destinations.
 
 3. **Configure Persistent Storage** (recommended):
    - Railway's filesystem is ephemeral - state files are lost on redeploy
@@ -237,7 +237,7 @@ python bot_runtime.py --bot
      - Set mount path to `/app/data`
      - Select volume size (e.g., 1GB is sufficient for state files)
    - This ensures `processed.json` and `undo_history.json` survive redeployments
-   - The application automatically detects and uses `/app/data` when available
+   - Set `DATA_DIR=/app/data` after the Volume is mounted. The path alone does not make container storage persistent.
    - Alternative: Use Railway's built-in database (PostgreSQL/Redis) for state persistence
 
 3. **Deploy**:
@@ -254,7 +254,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
 2. Log into the [Render Dashboard](https://dashboard.render.com).
 3. Click **New +** → **Blueprint**.
 4. Connect your GitHub repository.
-5. Render will automatically parse `render.yaml` and prompt you to input the environment variables (Zoom credentials, Telegram tokens, Google tokens, Folder IDs).
+5. Render will automatically parse `render.yaml` and prompt you to input the environment variables (Zoom credentials, Telegram tokens, Google tokens, `PART_ROUTING_JSON`).
 6. Click **Apply** to deploy!
 
 #### Method 2: Manual Dashboard Setup
@@ -274,6 +274,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    - `PART_ROUTING_JSON` (operator-verified Part video-folder and DOCX-index IDs)
    - `GOOGLE_TOKEN_G10_JSON`, `GOOGLE_TOKEN_G9_JSON`, etc. (paste JSON string directly)
    - `ENABLE_HEALTH_CHECK=true`
+   - `DATA_DIR=/app/data` (the path must be backed by an attached persistent disk for durable state)
 4. **Persistent Storage (Render Disks)**:
    - To preserve state files (`processed.json`, `undo_history.json`) across deploys:
    - Go to service **Settings** → **Disks** → **Add Disk**.
@@ -314,7 +315,7 @@ Railway's filesystem is ephemeral - files are lost on each deployment. This affe
 All configuration must be set as Railway environment variables:
 - Zoom credentials (ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET, ZOOM_USER_ID)
 - Telegram credentials (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
-- Google Drive folder IDs (g10, g9, etc.)
+- `PART_ROUTING_JSON` (operator-verified Grade/Part video-folder and DOCX-index IDs)
 - Google OAuth tokens as JSON strings (GOOGLE_TOKEN_G10_JSON, etc.)
 
 ## Development Conventions
