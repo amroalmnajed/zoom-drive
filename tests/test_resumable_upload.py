@@ -201,14 +201,13 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         wrong = {
             "id": "VID",
             "name": self.drive.metadata["name"],
-            "webViewLink": self.drive.metadata["webViewLink"],
-            "size": str(len(SOURCE)),
-            "parents": ["another-folder"],
         }
+        wrong_drive = FakeDrive(self.drive.metadata["name"], len(SOURCE))
+        wrong_drive.metadata["parents"] = ["another-folder"]
         with patch.object(drive_api, "find_file", return_value=wrong):
             with self.assertRaisesRegex(RuntimeError, "not verified in destination"):
                 drive_api.upload_recording(
-                    self.drive, FakeZoom(SOURCE), self.rec, self.folder, 1
+                    wrong_drive, FakeZoom(SOURCE), self.rec, self.folder, 1
                 )
     def test_429_when_previous_chunk_was_not_accepted(self):
         self._assert_integrity([(429, False), (308, True), (200, True)])
