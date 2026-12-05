@@ -426,7 +426,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                                             filter_from=args.filter_from,
                                             filter_to=args.filter_to,
                                             min_size=min_size, max_size=max_size,
-                                            shutdown_requested=_shutdown_requested)
+                                            shutdown_requested=lambda: _shutdown_requested)
     print(f"Done. Uploaded: {uploaded} | Skipped: {skipped} | Failed: {failed}")
     return 1 if failed else 0
 
