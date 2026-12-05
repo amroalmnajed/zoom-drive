@@ -120,8 +120,13 @@ class TestMultiRecordingSelection(unittest.TestCase):
         self.recs = [_rec("a", "G9 Class", 12), _rec("b", "G10 Revision", 11)]
         self.zoom = FakeZoom(self.recs)
         self.bot = FakeBot()
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
+        original_part_routing = config.PART_ROUTING
+        config.PART_ROUTING = {
+            "G9": {"1": {"folder_id": "g9p1", "index_file_id": "g9doc1"}},
+            "G10": {"1": {"folder_id": "g10p1", "index_file_id": "g10doc1"}},
+        }
+        self.addCleanup(setattr, config, "PART_ROUTING", original_part_routing)
+        tmp = tempfile.TemporaryDirectory()        self.addCleanup(tmp.cleanup)
         config.STATE_FILE = Path(tmp.name) / "processed.json"
         config.UNDO_FILE = Path(tmp.name) / "undo.json"
 
