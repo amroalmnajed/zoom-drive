@@ -514,6 +514,8 @@ def upload_recording(
             # Refresh token if it has expired
             if creds.expired or not creds.token:
                 creds.refresh(GoogleAuthRequest())
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                token_path.write_text(creds.to_json(), encoding="utf-8")
 
             chunk_end = min(offset + chunk_size, size) - 1  # inclusive
             actual_chunk = chunk_end - offset + 1
@@ -600,6 +602,19 @@ def upload_recording(
                 pct = offset / size * 100
                 print(f"\r  Uploading: {pct:5.1f}%  ({human_size(offset)} / {human_size(size)})", end="", flush=True)
                 _maybe_update_progress(offset)
+
+            elif status_code == 401:
+                failures += 1
+                if not creds.refresh_token or failures > config.MAX_RETRIES:
+                    raise RuntimeError("Drive rejected the upload token and it could not be refreshed safely.")
+                log.warning("Drive rejected the upload token; refreshing and reconciling the resumable offset.")
+                creds.refresh(GoogleAuthRequest())
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                token_path.write_text(creds.to_json(), encoding="utf-8")
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return completed
 
             elif status_code in (408, 429, 500, 502, 503, 504):
                 failures += 1
