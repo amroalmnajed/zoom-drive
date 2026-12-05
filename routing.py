@@ -132,7 +132,7 @@ def next_session_for_grade(drive, grade: str) -> int:
                     "refusing to guess Session S1 or any other number."
                 ) from exc
             for item in result.get("files", []):
-                match = re.search(r"_S(\\d+)\\.mp4$", item.get("name", ""), re.IGNORECASE)
+                match = re.search(r"_S(\d+)\.mp4$", item.get("name", ""), re.IGNORECASE)
                 if not match:
                     continue
                 session = int(match.group(1))
