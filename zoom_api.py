@@ -249,7 +249,7 @@ class ZoomClient:
                 raise ZoomError("Zoom did not honour Range request.")
             if resp.status_code == 206:
                 content_range = resp.headers.get("Content-Range", "")
-                match = re.fullmatch(r"bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", content_range.strip(), re.IGNORECASE)
+                match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", content_range.strip(), re.IGNORECASE)
                 if not match or int(match.group(1)) != start or int(match.group(2)) < start:
                     resp.close()
                     raise ZoomError(
