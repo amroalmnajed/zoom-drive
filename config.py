@@ -145,7 +145,6 @@ FOLDERS: dict[str, dict] = {
     "1": {
         "name": "IGCSE",
         "code": "G10",
-        "id": os.getenv("g10", "YOUR_GOOGLE_DRIVE_FOLDER_ID_1"),
         "keywords": ["Private G10", "G10"],
         "token_env": "GOOGLE_TOKEN_G10_JSON",
         "token_file": BASE_DIR / "token_g10.json",
@@ -153,7 +152,6 @@ FOLDERS: dict[str, dict] = {
     "2": {
         "name": "Pre-igcse",
         "code": "G9",
-        "id": os.getenv("g9", "YOUR_GOOGLE_DRIVE_FOLDER_ID_2"),
         "keywords": ["Pre-IGCSE", "Pre", "pre", "pre-", "Pre-"],
         "token_env": "GOOGLE_TOKEN_G9_JSON",
         "token_file": BASE_DIR / "token_g9.json",
@@ -312,15 +310,41 @@ def validate_config(need_google: bool = True) -> None:
         problems.append("UPLOAD_CHUNK_MB must be a positive multiple of 0.25. (Recommended: 8-16 MB)")
     if DEFAULT_FOLDER_KEY not in FOLDERS:
         problems.append(f"DEFAULT_FOLDER_KEY {DEFAULT_FOLDER_KEY!r} is not in FOLDERS. (Check config.py FOLDERS dict)")
+    # FOLDERS holds Grade-level OAuth/token routing only. Historical g9/g10
+    # IDs are not assumed to be Drive roots or Part folders.
     for key, folder in FOLDERS.items():
-        if not folder.get("id") or not folder.get("name"):
-            problems.append(f"Folder {key} needs both 'name' and 'id'. (Check config.py FOLDERS dict)")
-        # Check if folder ID is still a placeholder
-        if folder.get("id", "").startswith("YOUR_GOOGLE_DRIVE_FOLDER_ID"):
+        if not folder.get("name") or not folder.get("code"):
+            problems.append(f"Grade account {key} needs both name and code.")
+    configured_index_ids: set[str] = set()
+    for grade in ("G9", "G10"):
+        parts = PART_ROUTING.get(grade, {})
+        if not isinstance(parts, dict) or not parts:
             problems.append(
-                f"Folder {key} has a placeholder ID. Set {folder['code'].lower()} environment variable or edit config.py."
+                f"Missing PART_ROUTING_JSON mapping for {grade}. Configure verified Part folder_id and index_file_id values before running uploads."
             )
-
+            continue
+        numeric_parts = []
+        for part_key, destination in parts.items():
+            if not str(part_key).isdigit() or int(part_key) < 1:
+                problems.append(f"{grade} has invalid Part key {part_key!r}; use positive integer strings.")
+                continue
+            numeric_parts.append(int(part_key))
+            if not isinstance(destination, dict):
+                problems.append(f"{grade} Part {part_key} must be a JSON object.")
+                continue
+            for field in ("folder_id", "index_file_id"):
+                value = str(destination.get(field, "")).strip()
+                if not value or value.startswith("YOUR_"):
+                    problems.append(f"{grade} Part {part_key} is missing a verified {field}.")
+            index_id = str(destination.get("index_file_id", "")).strip()
+            if index_id:
+                if index_id in configured_index_ids:
+                    problems.append(f"Duplicate recording index file ID configured: {index_id}.")
+                configured_index_ids.add(index_id)
+        if numeric_parts:
+            expected = list(range(1, max(numeric_parts) + 1))
+            if sorted(set(numeric_parts)) != expected:
+                problems.append(f"{grade} Part routing must be contiguous from Part 1; missing Part keys detected.")
     if need_google:
         if GOOGLE_AUTH_MODE == "oauth":
             has_folder_tokens = any(f.get("token_file") and Path(f["token_file"]).exists() for f in FOLDERS.values())
