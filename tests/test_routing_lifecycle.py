@@ -282,11 +282,13 @@ class TestUndoSafety(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        old_state, old_undo = config.STATE_FILE, config.UNDO_FILE
+        old_state, old_undo, old_data = config.STATE_FILE, config.UNDO_FILE, config.DATA_DIR
         config.STATE_FILE = Path(self.tmp.name) / "processed.json"
         config.UNDO_FILE = Path(self.tmp.name) / "undo.json"
+        config.DATA_DIR = Path(self.tmp.name)
         self.addCleanup(setattr, config, "STATE_FILE", old_state)
         self.addCleanup(setattr, config, "UNDO_FILE", old_undo)
+        self.addCleanup(setattr, config, "DATA_DIR", old_data)
 
     def _entry(self, **extra):
         return {
