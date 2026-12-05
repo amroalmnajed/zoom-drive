@@ -558,66 +558,64 @@ def upload_recording(
                 log.warning("Drive PUT network error: %s", exc)
                 failures += 1
                 if failures > config.MAX_RETRIES:
-                    raise
+                    raise RuntimeError("Drive upload retry limit exhausted after a network error.") from exc
                 backoff_sleep(failures)
-                # Re-query where Drive got to
-                try:
-                    offset = _query_resume_offset(upload_uri)
-                    if offset < 0:
-                        break  # somehow complete
-                    _zoom_stream_at(offset)
-                except Exception:
-                    pass
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return completed
                 continue
-
             status_code = put_resp.status_code
 
             if status_code in (200, 201):
-                # Upload complete
-                offset = size
                 failures = 0
-                data = put_resp.json()
+                try:
+                    response_data = put_resp.json()
+                except (ValueError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("Drive reported completion with invalid response metadata.") from exc
+                data = _recover_completed_upload(
+                    drive, folder_id, name, response_data=response_data, expected_size=size
+                )
                 print(f"\r  Uploading: 100.0%  ({human_size(size)} / {human_size(size)})", flush=True)
                 elapsed = max(time.time() - started, 0.001)
                 print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
-                _send_progress(size, final=True)   # ← edit to ✅ complete
+                _send_progress(size, final=True)
                 return data
 
             elif status_code == 308:
-                # Resume Incomplete — Drive acknowledges this chunk
+                # Resume Incomplete — the server's Range header is authoritative.
                 failures = 0
                 range_hdr = put_resp.headers.get("Range", "")
-                if range_hdr:
-                    offset = int(range_hdr.split("-")[1]) + 1
-                else:
-                    offset += actual_chunk
+                new_offset = int(range_hdr.split("-")[1]) + 1 if range_hdr else 0
+                if new_offset < 0 or new_offset > size:
+                    raise RuntimeError(f"Drive returned invalid acknowledged offset {new_offset}.")
+                previous_offset = offset
+                offset = new_offset
+                if offset != previous_offset + actual_chunk:
+                    _zoom_stream_at(offset)
                 pct = offset / size * 100
                 print(f"\r  Uploading: {pct:5.1f}%  ({human_size(offset)} / {human_size(size)})", end="", flush=True)
-                _maybe_update_progress(offset)     # ← throttled Telegram edit
+                _maybe_update_progress(offset)
 
-            elif status_code in (500, 502, 503, 504):
+            elif status_code in (408, 429, 500, 502, 503, 504):
                 failures += 1
                 if failures > config.MAX_RETRIES:
-                    raise RuntimeError(f"Drive returned HTTP {status_code} {config.MAX_RETRIES} times; aborting.")
-                log.warning("Drive transient error HTTP %d; will resume (attempt %d).", status_code, failures)
-                backoff_sleep(failures)
-                try:
-                    new_offset = _query_resume_offset(upload_uri)
-                    if new_offset < 0:
-                        break  # complete
-                    if new_offset != offset:
-                        log.debug("Drive resume offset corrected %d -> %d", offset, new_offset)
-                        offset = new_offset
-                        _zoom_stream_at(offset)
-                except Exception:
-                    pass
-
-            elif status_code == 429:
-                failures += 1
-                retry_after = float(put_resp.headers.get("Retry-After", 0))
-                log.warning("Drive rate-limited (429); backing off.")
+                    raise RuntimeError(
+                        f"Drive returned HTTP {status_code}; upload retry limit ({config.MAX_RETRIES}) exhausted."
+                    )
+                retry_after = 0.0
+                if status_code == 429:
+                    try:
+                        retry_after = max(0.0, float(put_resp.headers.get("Retry-After", 0)))
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                log.warning("Drive returned ambiguous HTTP %d; reconciling server offset (attempt %d).",
+                            status_code, failures)
                 backoff_sleep(failures, retry_after)
-
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return completed
             else:
                 raise RuntimeError(
                     f"Drive upload failed with unexpected HTTP {status_code}: {put_resp.text[:300]}"
@@ -630,9 +628,16 @@ def upload_recording(
             except Exception:
                 pass
 
-    # Should not reach here unless offset == size without a 200/201
+    # A 308 at the advertised file size is still not proof of completion.
+    completed_offset = _query_resume_offset(upload_uri)
+    if completed_offset != -1:
+        raise RuntimeError(
+            f"Drive upload reached local EOF but the resumable session is not complete "
+            f"(server offset {completed_offset}/{size})."
+        )
+    result = _recover_completed_upload(drive, folder_id, name, expected_size=size)
     elapsed = max(time.time() - started, 0.001)
     print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
     _send_progress(size, final=True)
-    return None
+    return result
 
