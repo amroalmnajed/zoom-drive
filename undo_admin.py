@@ -254,6 +254,13 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
     if not e or e.get("undone"):
         bot.send_message("ℹ️ That upload was already undone (or is no longer on record).")
         return
+    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
+    if not owns_video and not e.get("docx_updated"):
+        bot.send_message(
+            "⚠️ This historical Undo entry does not prove the bot created the Drive video "
+            "or changed its recording index. Nothing was changed; the file and state were preserved."
+        )
+        return
     folder = dict(config.FOLDERS[e["folder_key"]])
     if e.get("destination_folder_id"):
         folder["id"] = e["destination_folder_id"]
