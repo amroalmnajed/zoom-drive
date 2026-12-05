@@ -178,11 +178,19 @@ class StateStore:
         destinations = entry.get("_destinations")
         if isinstance(destinations, dict) and destinations:
             # A legacy Undo item does not identify a specific Part; preserve
-            # all newer destinations and only clear the legacy completion flag.
-            entry.pop("status", None)
-            entry.pop("at", None)
-            entry.pop("folder", None)
-            entry["status"] = "partial"
+            # all newer destinations and only recalculate the summary.
+            states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
+            expected = entry.get("_expected_grades", [])
+            verified_grades = {
+                str(name).split(":", 1)[0].upper()
+                for name, value in destinations.items()
+                if isinstance(value, dict) and value.get("status") == "verified"
+            }
+            all_verified = bool(states) and all(value == "verified" for value in states)
+            complete = all_verified and all(str(grade).upper() in verified_grades for grade in expected)
+            entry["status"] = "uploaded" if complete else (
+                "partial" if any(value == "verified" for value in states) else "failed"
+            )
             entry["at"] = self._now()
             self._save()
             return
