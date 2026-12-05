@@ -132,7 +132,7 @@ def _handle_reset_yes(bot: "TelegramBot") -> None:
         return
     try:
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
         backup_path = config.DATA_DIR / f"processed_pre_reset_{timestamp}.json"
         backup_path.write_bytes(state_path.read_bytes())
         temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
@@ -261,7 +261,17 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
             "or changed its recording index. Nothing was changed; the file and state were preserved."
         )
         return
-    folder = dict(config.FOLDERS[e["folder_key"]])
+    folder_key = e.get("folder_key")
+    if folder_key not in config.FOLDERS:
+        grade = str(e.get("grade", "")).upper()
+        folder_key = next(
+            (key for key, value in config.FOLDERS.items() if value.get("code") == grade),
+            None,
+        )
+    if folder_key not in config.FOLDERS:
+        bot.send_message("⚠️ This Undo entry has no verified Grade account mapping. Nothing was changed.")
+        return
+    folder = dict(config.FOLDERS[folder_key])
     if e.get("destination_folder_id"):
         folder["id"] = e["destination_folder_id"]
     try:
