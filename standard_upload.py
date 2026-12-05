@@ -18,7 +18,7 @@ from state import StateStore
 from undo_store import UndoStore
 from zoom_api import ZoomClient
 from drive_api import get_drive_service
-from routing import next_session_for_grade, resolve_destination, destination_folder
+from routing import next_session_for_grade, retry_session_for_grade, resolve_destination, destination_folder
 from upload_lifecycle import complete_destination
 from telegram_bot import TelegramBot
 from error_handler import format_error_notification, log_error_with_traceback
@@ -318,8 +318,10 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
             try:
                 # Dry-runs do not authenticate to Drive; the resolver still enforces
                 # that the proposed destination is explicitly configured.
-                auto_s = 1 if dry_run else next_session_for_grade(drive, folder["code"])
-                session_num = bot.get_session_number(rec, folder, auto_s)
+                session_num = retry_session_for_grade(state, rec.key, folder["code"])
+                if session_num is None:
+                    auto_s = 1 if dry_run else next_session_for_grade(drive, folder["code"])
+                    session_num = bot.get_session_number(rec, folder, auto_s)
                 destination = resolve_destination(folder["code"], session_num)
                 part_folder = destination_folder(folder, destination)
                 code = folder.get("code", "Course")
