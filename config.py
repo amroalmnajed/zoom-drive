@@ -19,7 +19,7 @@ log = logging.getLogger("zoom_to_drive")
 try:
     from dotenv import load_dotenv
 
-    load_dotenv(BASE_DIR / ".env", override=True)
+    load_dotenv(BASE_DIR / ".env", override=False)
 except ImportError:  # pragma: no cover - dotenv is optional
     pass
 
@@ -199,7 +199,29 @@ UNDO_FILE = DATA_DIR / "undo_history.json"
 
 # /undo moves the uploaded video to the Drive Bin (recoverable for 30 days).
 # Set UNDO_DELETE_PERMANENTLY=1 to delete it for good and free the space at once.
-UNDO_DELETE_PERMANENTLY = os.getenv("UNDO_DELETE_PERMANENTLY", "1") == "1"
+UNDO_DELETE_PERMANENTLY_REQUESTED = os.getenv("UNDO_DELETE_PERMANENTLY", "0") == "1"
+UNDO_PERMANENT_DELETE_CONFIRM = os.getenv("UNDO_PERMANENT_DELETE_CONFIRM", "")
+UNDO_DELETE_PERMANENTLY = (
+    UNDO_DELETE_PERMANENTLY_REQUESTED
+    and UNDO_PERMANENT_DELETE_CONFIRM == "I_UNDERSTAND_PERMANENT_DELETE"
+)
+if UNDO_DELETE_PERMANENTLY_REQUESTED and not UNDO_DELETE_PERMANENTLY:
+    log.warning(
+        "Permanent Undo deletion was requested but the explicit confirmation is missing; "
+        "Undo will move owned videos to the Drive Bin instead."
+    )
+
+# Operator-verified mapping only. Never infer folder or index IDs from Grade roots.
+# JSON schema: {"G9":{"1":{"folder_id":"...","index_file_id":"...","name":"..."}},
+#               "G10":{"1":{"folder_id":"...","index_file_id":"...","name":"..."}}}
+import json as _json
+_part_routing_raw = os.getenv("PART_ROUTING_JSON", "").strip()
+try:
+    PART_ROUTING = _json.loads(_part_routing_raw) if _part_routing_raw else {}
+    if not isinstance(PART_ROUTING, dict):
+        raise ValueError("PART_ROUTING_JSON must be a JSON object")
+except (ValueError, TypeError) as exc:
+    raise ValueError(f"Invalid PART_ROUTING_JSON: {exc}") from exc
 LOG_FILE = DATA_DIR / "zoom_to_drive.log"
 
 # Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL
