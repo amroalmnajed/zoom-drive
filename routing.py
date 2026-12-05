@@ -136,6 +136,17 @@ def next_session_for_grade(drive, grade: str) -> int:
                 if not match:
                     continue
                 session = int(match.group(1))
+                expected_part, _within_part = part_for_session(grade, session)
+                expected_entry = _part_map(grade).get(str(expected_part))
+                expected_folder = (
+                    str(expected_entry.get("folder_id", "")).strip()
+                    if isinstance(expected_entry, dict) else ""
+                )
+                if expected_folder != folder_id:
+                    raise RoutingConfigurationError(
+                        f"{grade} S{session} is stored in Part folder {folder_id}, "
+                        f"but cumulative numbering assigns it to Part {expected_part} ({expected_folder or 'unconfigured'})."
+                    )
                 file_id = str(item.get("id") or item.get("name") or "")
                 if session in seen_sessions and seen_sessions[session] != (folder_id, file_id):
                     raise RoutingConfigurationError(
