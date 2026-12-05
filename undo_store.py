@@ -27,14 +27,19 @@ class UndoStore:
         self._data: list[dict] = []
         if path.exists():
             try:
-                self._data = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError) as exc:
-                log.warning("Could not read %s (%s); starting empty.", path, exc)
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, list) or any(not isinstance(item, dict) for item in loaded):
+                    raise ValueError("undo history must be a list of objects")
+                self._data = loaded
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                log.error("Could not safely read %s (%s); refusing to overwrite Undo history.", path, exc)
+                raise
 
     def _save(self) -> None:
-        """Persist undo history to disk, keeping only MAX_ENTRIES."""
+        """Atomically persist Undo history without replacing unreadable history."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._data = self._data[-MAX_ENTRIES:]
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
 
