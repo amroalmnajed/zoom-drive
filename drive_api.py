@@ -672,13 +672,15 @@ def upload_recording(
                 pass
 
     # A 308 at the advertised file size is still not proof of completion.
-    completed_offset = _query_resume_offset(upload_uri)
-    if completed_offset != -1:
+    # Reconcile through the same authenticated path used for ambiguous responses:
+    # it supplies size/token, refreshes a rejected token, and only returns a file
+    # after Drive reports that the session is complete.
+    result = _reconcile_after_ambiguous_response()
+    if result is None:
         raise RuntimeError(
             f"Drive upload reached local EOF but the resumable session is not complete "
-            f"(server offset {completed_offset}/{size})."
+            f"(server offset {offset}/{size})."
         )
-    result = _recover_completed_upload(drive, folder_id, name, expected_size=size)
     elapsed = max(time.time() - started, 0.001)
     print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
     _send_progress(size, final=True)
