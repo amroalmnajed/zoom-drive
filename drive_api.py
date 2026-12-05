@@ -474,13 +474,37 @@ def upload_recording(
         zoom_resp = zoom.open_download(rec.download_url, start=start)
         return zoom_resp
 
+    def _shutdown_now() -> bool:
+        return bool(shutdown_requested() if callable(shutdown_requested) else shutdown_requested)
+
+    def _reconcile_after_ambiguous_response() -> Optional[dict]:
+        nonlocal offset, failures
+        while True:
+            try:
+                confirmed = _query_resume_offset(upload_uri)
+                if confirmed == -1:
+                    return _recover_completed_upload(drive, folder_id, name, expected_size=size)
+                if confirmed < 0 or confirmed > size:
+                    raise RuntimeError(f"Drive returned invalid resumable offset {confirmed}.")
+                offset = confirmed
+                # The Zoom stream may have advanced beyond the server offset.
+                _zoom_stream_at(offset)
+                return None
+            except Exception as exc:
+                failures += 1
+                if failures > config.MAX_RETRIES:
+                    raise RuntimeError(
+                        f"Could not reconcile Drive upload state after {config.MAX_RETRIES} retries; stopping safely."
+                    ) from exc
+                backoff_sleep(failures)
+
     try:
         _zoom_stream_at(0)
         _send_progress(0)   # send the initial "0%" progress message
 
         while offset < size:
             # Check for shutdown signal
-            if shutdown_requested:
+            if _shutdown_now():
                 log.info("Upload interrupted by shutdown signal at offset %d/%d", offset, size)
                 return None
             # Refresh token if it has expired
