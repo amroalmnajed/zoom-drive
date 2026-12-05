@@ -259,6 +259,7 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         """A terminal 308 is queried with auth and must not be treated as complete."""
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(308, True), (308, True)])
+        server.query_401_once = True
         creds = FakeCreds()
         with patch.object(drive_api, "find_file", return_value=None), \
              patch.object(drive_api, "_load_google_credentials", return_value=creds), \
@@ -270,6 +271,8 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(bytes(server.remote), SOURCE)
         self.assertIn("bytes */8", server.query_ranges)
         self.assertIn("Bearer mock-token", server.query_auth)
+        self.assertIn("Bearer refreshed-token", server.query_auth)
+        self.assertEqual(creds.refresh_count, 1)
         self.assertEqual(zoom.starts, [0])  # no new Zoom Range request at EOF
 
     def test_retry_exhaustion_stops_without_claiming_success(self):
