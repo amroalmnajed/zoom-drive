@@ -1,4 +1,5 @@
 import time
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from typing import Iterator, Optional
@@ -240,9 +241,20 @@ class ZoomClient:
                 body = resp.text[:300]
                 resp.close()
                 raise ZoomError(f"Zoom download error HTTP {resp.status_code}: {body}")
+            if resp.status_code not in (200, 206):
+                resp.close()
+                raise ZoomError(f"Unexpected Zoom download HTTP status {resp.status_code}.")
             if start > 0 and resp.status_code != 206:
                 resp.close()
                 raise ZoomError("Zoom did not honour Range request.")
+            if resp.status_code == 206:
+                content_range = resp.headers.get("Content-Range", "")
+                match = re.fullmatch(r"bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", content_range.strip(), re.IGNORECASE)
+                if not match or int(match.group(1)) != start or int(match.group(2)) < start:
+                    resp.close()
+                    raise ZoomError(
+                        f"Zoom returned an invalid Content-Range for requested offset {start}: {content_range!r}."
+                    )
             return resp
     def get_content_length(self, url: str) -> int:
         """Get the content length of a recording.
