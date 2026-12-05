@@ -120,6 +120,12 @@ def retry_session_for_grade(state_store, recording_key: str, grade: str) -> int 
             continue
         session_number = entry.get("session_number")
         if isinstance(session_number, int) and not isinstance(session_number, bool) and session_number > 0:
+            expected_part, _within = part_for_session(grade, session_number)
+            expected_key = f"{grade}:P{expected_part}"
+            if str(destination_key).upper() != expected_key:
+                raise RoutingConfigurationError(
+                    f"Stored retry session {session_number} does not match destination {destination_key}; refusing to reroute it."
+                )
             pending.append(session_number)
     if len(pending) > 1:
         raise RoutingConfigurationError(
