@@ -112,7 +112,7 @@ def next_session_for_grade(drive, grade: str) -> int:
     if drive is None:
         raise RoutingConfigurationError("A Google Drive connection is required to determine the next Session.")
     folder_ids = configured_part_folder_ids(grade)
-    seen_sessions: dict[int, str] = {}
+    seen_sessions: dict[int, tuple[str, str]] = {}
     for folder_id in folder_ids:
         page_token = None
         while True:
@@ -136,18 +136,19 @@ def next_session_for_grade(drive, grade: str) -> int:
                 if not match:
                     continue
                 session = int(match.group(1))
-                if session in seen_sessions and seen_sessions[session] != folder_id:
+                file_id = str(item.get("id") or item.get("name") or "")
+                if session in seen_sessions and seen_sessions[session] != (folder_id, file_id):
                     raise RoutingConfigurationError(
-                        f"Duplicate destination detected for {grade} S{session} in multiple Part folders."
+                        f"Duplicate destination detected for {grade} S{session} in multiple Drive files."
                     )
-                seen_sessions[session] = folder_id
+                seen_sessions[session] = (folder_id, file_id)
             page_token = result.get("nextPageToken")
             if not page_token:
                 break
 
     if seen_sessions:
         numbers = sorted(seen_sessions)
-        gaps = [number for number in range(numbers[0], numbers[-1] + 1) if number not in seen_sessions]
+        gaps = [number for number in range(1, numbers[-1] + 1) if number not in seen_sessions]
         if gaps:
             log.warning("Suspicious missing %s sessions in configured Drive Parts: %s", grade, gaps[:30])
     return max(seen_sessions, default=0) + 1
