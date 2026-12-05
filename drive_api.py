@@ -493,7 +493,7 @@ def upload_recording(
     def _shutdown_now() -> bool:
         return bool(shutdown_requested() if callable(shutdown_requested) else shutdown_requested)
 
-    def _reconcile_after_ambiguous_response() -> Optional[dict]:
+    def _reconcile_after_ambiguous_response(reopen_zoom: bool = True) -> Optional[dict]:
         nonlocal offset, failures
         while True:
             try:
@@ -507,8 +507,11 @@ def upload_recording(
                 if confirmed < 0 or confirmed > size:
                     raise RuntimeError(f"Drive returned invalid resumable offset {confirmed}.")
                 offset = confirmed
-                # The Zoom stream may have advanced beyond the server offset.
-                _zoom_stream_at(offset)
+                # During a live retry, reposition Zoom to Drive's acknowledged offset.
+                # The terminal completion probe runs after the Zoom stream has closed
+                # and must not reopen a new download at EOF.
+                if reopen_zoom:
+                    _zoom_stream_at(offset)
                 return None
             except Exception as exc:
                 if "401" in str(exc) and creds.refresh_token:
@@ -675,7 +678,7 @@ def upload_recording(
     # Reconcile through the same authenticated path used for ambiguous responses:
     # it supplies size/token, refreshes a rejected token, and only returns a file
     # after Drive reports that the session is complete.
-    result = _reconcile_after_ambiguous_response()
+    result = _reconcile_after_ambiguous_response(reopen_zoom=False)
     if result is None:
         raise RuntimeError(
             f"Drive upload reached local EOF but the resumable session is not complete "
