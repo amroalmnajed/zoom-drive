@@ -87,7 +87,7 @@ class SimulatedResumableSession:
 
     def put(self, _url, headers=None, data=None, **_kwargs):
         headers = headers or {}
-        if headers.get("Content-Range") == "bytes */*":
+        if headers.get("Content-Range", "").startswith("bytes */"):
             if self.completed:
                 return FakeResponse(200, payload={"id": "VID"})
             if self.remote:
