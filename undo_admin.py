@@ -110,14 +110,39 @@ def _handle_stats(bot: "TelegramBot") -> None:
 
 
 def _handle_reset(bot: "TelegramBot") -> None:
-    """Clear processed.json after confirmation."""
-    state_path = config.STATE_FILE
-    if state_path.exists():
-        state_path.unlink()
-        bot.send_message("🗑️ <b>Reset complete.</b> processed.json cleared — all recordings will be offered again.")
-    else:
+    """Request confirmation before backing up and clearing processed state."""
+    if not config.STATE_FILE.exists():
         bot.send_message("ℹ️ Nothing to reset — processed.json did not exist.")
+        return
+    bot.send_message(
+        "⚠️ <b>Confirm reset?</b> This will back up processed.json, then clear only the processed recording state. "
+        "Undo history will be kept.",
+        reply_markup={"inline_keyboard": [[
+            {"text": "✅ Yes, back up and reset", "callback_data": "resetyes:confirm"},
+            {"text": "✖ Cancel", "callback_data": "resetno:confirm"}
+        ]]},
+    )
 
+
+def _handle_reset_yes(bot: "TelegramBot") -> None:
+    """Back up processed.json before atomically clearing it."""
+    state_path = config.STATE_FILE
+    if not state_path.exists():
+        bot.send_message("ℹ️ Nothing to reset — processed.json did not exist.")
+        return
+    try:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        backup_path = config.DATA_DIR / f"processed_pre_reset_{timestamp}.json"
+        backup_path.write_bytes(state_path.read_bytes())
+        temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
+        temp_path.write_text("{}", encoding="utf-8")
+        import os
+        os.replace(temp_path, state_path)
+        bot.send_message(f"✅ <b>Reset complete.</b> Backup saved as <code>{backup_path.name}</code>. Undo history was preserved.")
+    except Exception as exc:
+        bot.send_message(f"❌ <b>Reset aborted.</b> The state was not cleared because backup/reset failed: {exc}")
+        log.error("State reset failed: %s", exc, exc_info=True)
 
 def _handle_backup(bot: "TelegramBot") -> None:
     """Backup state files (processed.json and undo_history.json) as a downloadable file."""
@@ -183,17 +208,18 @@ def _handle_restore_from_telegram(bot: "TelegramBot", file_id: str, filename: st
 
 
 def _describe(e: dict) -> str:
-    """Describe what an undo operation will do."""
+    """Describe only actions supported by recorded ownership metadata."""
     parts = []
     if e.get("docx_updated"):
         parts.append(f"remove the link from <b>{e.get('docx_name')}</b>")
-    if e.get("video_uploaded"):
+    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
+    if owns_video and e.get("video_id"):
         how = "permanently delete" if config.UNDO_DELETE_PERMANENTLY else "move to the Drive Bin"
-        parts.append(f"{how} <code>{e['video_name']}</code>")
+        parts.append(f"{how} <code>{e.get('video_name')}</code> (created by this bot operation)")
+    elif e.get("video_id"):
+        parts.append(f"leave <code>{e.get('video_name')}</code> untouched (this entry does not prove the bot created it)")
     parts.append("offer this recording again on the next /run")
-    return "\n".join(f"• {p}" for p in parts)
-
-
+    return "\\n".join(f"• {p}" for p in parts)
 def _handle_undo_list(bot: "TelegramBot") -> None:
     """List recent uploads available for undo."""
     undo = UndoStore(config.UNDO_FILE)
