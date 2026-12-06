@@ -1,15 +1,112 @@
+import json
 import logging
+import os
 import random
 import sys
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from typing import Optional
+from pathlib import Path
+from typing import Iterator, Optional
 
 import config
 from models import Recording
 
 log = logging.getLogger("zoom_to_drive")
+
+_STATE_IO_LOCK_GUARD = threading.Lock()
+_STATE_IO_LOCKS: dict[str, threading.RLock] = {}
+
+
+def get_state_io_lock(directory: Path) -> threading.RLock:
+    """Return a shared reentrant lock serializing state/undo/restore I/O within a directory."""
+    key = str(directory.resolve())
+    with _STATE_IO_LOCK_GUARD:
+        lock = _STATE_IO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STATE_IO_LOCKS[key] = lock
+        return lock
+
+
+def atomic_write_json(target_path: Path, data: object) -> None:
+    """Atomically write JSON data to target_path under the shared directory lock."""
+    with get_state_io_lock(target_path.parent):
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_name(f".{target_path.name}.tmp.{uuid.uuid4().hex[:8]}")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target_path)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+class SingleInstanceError(RuntimeError):
+    """Raised when another bot process already owns DATA_DIR."""
+
+
+def _acquire_os_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt  # pylint: disable=import-error
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl  # pylint: disable=import-error
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_os_lock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt  # pylint: disable=import-error
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        import fcntl  # pylint: disable=import-error
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+@contextmanager
+def single_instance_lock(directory: Path, name: str = ".bot_runtime.lock") -> Iterator[Path]:
+    """Acquire a non-blocking exclusive OS file lock preventing concurrent bot processes on directory."""
+    resolved = directory.resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    lock_path = resolved / name
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            _acquire_os_lock(fd)
+            locked = True
+        except OSError as exc:
+            raise SingleInstanceError(
+                f"Another zoom-drive process already holds the state lock at {lock_path}; "
+                "run only a single process per DATA_DIR."
+            ) from exc
+        os.lseek(fd, 0, os.SEEK_SET)
+        payload = f"pid={os.getpid()}\n".encode("ascii")
+        os.write(fd, payload)
+        os.ftruncate(fd, len(payload))
+        yield lock_path
+    finally:
+        if locked:
+            _release_os_lock(fd)
+        os.close(fd)
 
 def setup_logging() -> None:
     """Configure logging with console and rotating file handlers.
@@ -123,3 +220,20 @@ def build_drive_filename(rec: Recording, course_code: str, session_num: int) -> 
     else:
         date_str = datetime.now(timezone.utc).strftime("%Y%m%d")
     return f"GMT{date_str}_{course_code}_S{session_num}.mp4"
+
+
+def notify_manual_reconciliation(bot, rec: Recording, state_store) -> None:
+    """Notify operator via Telegram when manual_reconciliation blocks automatic re-upload."""
+    entry_info = state_store.get(rec.key) or {}
+    reason = entry_info.get("_manual_reconciliation_reason") or (
+        "legacy restored record lacks verified destination and session"
+    )
+    bot.send_message(
+        f"🛡️ <b>Manual reconciliation required:</b> <code>{rec.topic}</code>\n"
+        f"Reason: {reason}. Automatic re-upload was blocked."
+    )
+    log.warning(
+        "Blocked automatic re-upload for manual_reconciliation recording %s: %s",
+        rec.key,
+        reason,
+    )

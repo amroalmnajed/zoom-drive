@@ -1,4 +1,5 @@
 import time
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from typing import Iterator, Optional
@@ -217,37 +218,44 @@ class ZoomClient:
         )
 
     def open_download(self, url: str, start: int = 0) -> requests.Response:
-        """Open a streaming download connection for a recording.
-
-        Args:
-            url: Recording download URL
-            start: Byte offset to resume from (for resumable downloads)
-
-        Returns:
-            Streaming response object
-
-        Raises:
-            ZoomError: If download fails or Range request not honored
-        """
-        token = self._get_token()
-        sep = "&" if "?" in url else "?"
-        download_url = f"{url}{sep}access_token={token}"
-        headers = {"Range": f"bytes={start}-"} if start > 0 else {}
-        try:
-            resp = requests.get(
-                download_url, headers=headers, stream=True, timeout=(10, config.HTTP_TIMEOUT_SECONDS), allow_redirects=True
-            )
-        except requests.RequestException as exc:
-            raise ZoomError(f"Failed to start Zoom download: {exc}") from exc
-        if resp.status_code >= 400:
-            body = resp.text[:300]
-            resp.close()
-            raise ZoomError(f"Zoom download error HTTP {resp.status_code}: {body}")
-        if start > 0 and resp.status_code != 206:
-            resp.close()
-            raise ZoomError("Zoom did not honour Range request.")
-        return resp
-
+        """Open a Zoom streaming download, refreshing once when Zoom rejects a token."""
+        refreshed = False
+        while True:
+            token = self._get_token()
+            sep = "&" if "?" in url else "?"
+            download_url = f"{url}{sep}access_token={token}"
+            headers = {"Range": f"bytes={start}-"} if start > 0 else {}
+            try:
+                resp = requests.get(
+                    download_url, headers=headers, stream=True,
+                    timeout=(10, config.HTTP_TIMEOUT_SECONDS), allow_redirects=True
+                )
+            except requests.RequestException as exc:
+                raise ZoomError(f"Failed to start Zoom download: {exc}") from exc
+            if resp.status_code == 401 and not refreshed:
+                resp.close()
+                self._token = None
+                refreshed = True
+                continue
+            if resp.status_code >= 400:
+                body = resp.text[:300]
+                resp.close()
+                raise ZoomError(f"Zoom download error HTTP {resp.status_code}: {body}")
+            if resp.status_code not in (200, 206):
+                resp.close()
+                raise ZoomError(f"Unexpected Zoom download HTTP status {resp.status_code}.")
+            if start > 0 and resp.status_code != 206:
+                resp.close()
+                raise ZoomError("Zoom did not honour Range request.")
+            if resp.status_code == 206:
+                content_range = resp.headers.get("Content-Range", "")
+                match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", content_range.strip(), re.IGNORECASE)
+                if not match or int(match.group(1)) != start or int(match.group(2)) < start:
+                    resp.close()
+                    raise ZoomError(
+                        f"Zoom returned an invalid Content-Range for requested offset {start}: {content_range!r}."
+                    )
+            return resp
     def get_content_length(self, url: str) -> int:
         """Get the content length of a recording.
 

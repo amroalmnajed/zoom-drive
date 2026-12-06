@@ -30,17 +30,22 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 
 # Copy application code
 COPY *.py ./
-COPY env.example .env
 
-# Create directory for state files
+# Create directory for persistent state, logs, and restore journals.
+# Never declare VOLUME here: an undeclared anonymous volume hides missing disk mounts.
 RUN mkdir -p /app/data
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
+ENV ENABLE_HEALTH_CHECK=true
 ENV HEALTH_PORT=8080
+ENV DATA_DIR=/app/data
 
 # Expose health check and webhook ports
 EXPOSE 8080 8443
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+    CMD sh -c 'curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${PORT:-${HEALTH_PORT:-8080}}/livez" | grep -q "^200$"'
 
 # Run the bot
 CMD ["python", "bot_runtime.py", "--bot"]

@@ -63,10 +63,23 @@ def validate_env() -> int:
         print(f"  ❌ TELEGRAM_BOT_TOKEN is not set")
     
     if config.TELEGRAM_CHAT_ID:
-        print(f"  ✅ TELEGRAM_CHAT_ID: {config.TELEGRAM_CHAT_ID}")
+        if config.parse_telegram_chat_id(config.TELEGRAM_CHAT_ID) is not None:
+            print(f"  ✅ TELEGRAM_CHAT_ID: {config.TELEGRAM_CHAT_ID}")
+        else:
+            errors.append("TELEGRAM_CHAT_ID is invalid (expected a non-zero numeric chat ID)")
+            print(f"  ❌ TELEGRAM_CHAT_ID is invalid: {config.TELEGRAM_CHAT_ID}")
     else:
         errors.append("TELEGRAM_CHAT_ID is not set")
         print(f"  ❌ TELEGRAM_CHAT_ID is not set")
+
+    auth_valid, auth_ids, auth_err = config.validate_telegram_authorized_user_ids(
+        config.TELEGRAM_AUTHORIZED_USER_IDS
+    )
+    if auth_valid:
+        print(f"  ✅ TELEGRAM_AUTHORIZED_USER_IDS: {len(auth_ids)} user(s) configured")
+    else:
+        errors.append(f"TELEGRAM_AUTHORIZED_USER_IDS: {auth_err}")
+        print(f"  ❌ TELEGRAM_AUTHORIZED_USER_IDS: {auth_err}")
     
     # Check Google Drive credentials
     print("\n☁️ Google Drive Credentials:")
@@ -108,11 +121,32 @@ def validate_env() -> int:
     print(f"  ℹ️  LOCAL_TIMEZONE: {config.LOCAL_TIMEZONE}")
     print(f"  ℹ️  UPLOAD_CHUNK_MB: {config.UPLOAD_CHUNK_MB}")
     print(f"  ℹ️  SCHEDULED_RUN_TIME: {config.SCHEDULED_RUN_TIME or 'Not set'}")
+    hmac_valid, _, hmac_err = config.validate_undo_ownership_hmac_secret(
+        config.UNDO_OWNERSHIP_HMAC_SECRET
+    )
+    if hmac_valid:
+        print("  ✅ UNDO_OWNERSHIP_HMAC_SECRET: configured (valid 256-bit+ hex secret)")
+    else:
+        errors.append(f"UNDO_OWNERSHIP_HMAC_SECRET invalid: {hmac_err}")
+        print(f"  ❌ UNDO_OWNERSHIP_HMAC_SECRET invalid: {hmac_err}")
+    storage_ok, storage_msg = config.verify_persistent_storage(config.DATA_DIR)
+    if storage_ok:
+        print(f"  ✅ Persistent storage check: {storage_msg}")
+    else:
+        errors.append(f"DATA_DIR storage check failed: {storage_msg}")
+        print(f"  ❌ Persistent storage check failed: {storage_msg}")
     
     # Check folders
-    print("\n📂 Folder Configuration:")
+    print("\n📂 Grade / Part Configuration:")
     for key, folder in config.FOLDERS.items():
-        print(f"  ℹ️  {key}: {folder['name']} (ID: {folder['id']})")
+        print(f"  ℹ️  Account {key}: {folder['name']} ({folder['code']})")
+    for grade in ("G9", "G10"):
+        for part, destination in sorted(config.PART_ROUTING.get(grade, {}).items()):
+            print(
+                f"  ℹ️  {grade} Part {part}: folder_id configured="
+                f"{bool(destination.get('folder_id'))}; index_file_id configured="
+                f"{bool(destination.get('index_file_id'))}"
+            )
     
     # Print summary
     print_section("Validation Summary")

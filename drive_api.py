@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 import requests
@@ -19,6 +21,15 @@ from googleapiclient.http import MediaUpload
 
 import config
 from models import ZoomError, Recording
+from undo_ownership import (
+    DESTINATION_FOLDER_KEY,
+    DRIVE_FILE_METADATA_FIELDS,
+    OPERATION_ID_KEY,
+    OWNERSHIP_MARKER_KEY,
+    OWNERSHIP_MARKER_VALUE,
+    build_drive_app_properties,
+    create_ownership_proof,
+)
 from utils import backoff_sleep, build_drive_filename, human_size
 from zoom_api import ZoomClient
 
@@ -95,16 +106,20 @@ def get_drive_service(folder: Optional[dict] = None):
     return build("drive", "v3", http=http, cache_discovery=False)
 
 def preflight_check_folders(drive) -> None:
-    for key, folder in config.FOLDERS.items():
-        try:
-            meta = drive.files().get(
-                fileId=folder["id"], fields="id,name,mimeType,trashed", supportsAllDrives=True
-            ).execute(num_retries=3)
-            if meta.get("mimeType") != "application/vnd.google-apps.folder" or meta.get("trashed"):
-                print(f"  ! Folder {key} ({folder['name']}): ID is not a live folder.")
-        except HttpError as exc:
-            print(f"  ! Folder {key} ({folder['name']}): cannot access it (HTTP {exc.resp.status}).")
-
+    """Check only explicit Grade/Part folders; never infer Grade roots from legacy IDs."""
+    for grade, parts in config.PART_ROUTING.items():
+        for part_number, destination in parts.items():
+            folder_id = destination.get("folder_id") if isinstance(destination, dict) else None
+            if not folder_id:
+                continue
+            try:
+                meta = drive.files().get(
+                    fileId=folder_id, fields="id,name,mimeType,trashed", supportsAllDrives=True
+                ).execute(num_retries=3)
+                if meta.get("mimeType") != "application/vnd.google-apps.folder" or meta.get("trashed"):
+                    print(f"  ! {grade} Part {part_number}: configured ID is not a live Drive folder.")
+            except HttpError as exc:
+                print(f"  ! {grade} Part {part_number}: cannot access configured folder (HTTP {exc.resp.status}).")
 def create_folder_if_missing(drive, parent_id: str, folder_name: str) -> str:
     """Create a folder in Drive if it doesn't exist.
     
@@ -151,33 +166,38 @@ def drive_file_exists(drive, folder_id: str, name: str) -> Optional[str]:
     return files[0]["id"] if files else None
 
 def find_file(drive, folder_id: str, name: str) -> Optional[dict]:
-    """Like drive_file_exists but returns id, name and webViewLink."""
+    """Find one exact-name file; reject duplicate matches instead of choosing arbitrarily."""
     safe = name.replace("\\", "\\\\").replace("'", "\\'")
     query = f"name = '{safe}' and '{folder_id}' in parents and trashed = false"
     result = drive.files().list(
-        q=query, fields="files(id,name,webViewLink)", pageSize=1,
+        q=query, fields=f"files({DRIVE_FILE_METADATA_FIELDS})", pageSize=2,
         supportsAllDrives=True, includeItemsFromAllDrives=True,
     ).execute(num_retries=3)
     files = result.get("files", [])
+    if len(files) > 1:
+        raise RuntimeError(f"Multiple Drive files named {name!r} exist in destination {folder_id}; refusing ambiguous upload.")
     return files[0] if files else None
 
 def get_next_session_number(drive, folder_id: str) -> int:
-    if not drive:
-        return 1
+    """Legacy single-folder helper with pagination and fail-closed semantics."""
+    if drive is None:
+        raise RuntimeError("Google Drive is required to determine the next Session number.")
     query = f"'{folder_id}' in parents and trashed = false"
-    try:
+    numbers = []
+    page_token = None
+    while True:
         result = drive.files().list(
-            q=query, fields="files(name)", pageSize=1000, supportsAllDrives=True, includeItemsFromAllDrives=True
+            q=query, fields="nextPageToken,files(name)", pageSize=1000,
+            pageToken=page_token, supportsAllDrives=True, includeItemsFromAllDrives=True,
         ).execute(num_retries=3)
-        numbers = []
-        for f in result.get("files", []):
-            match = re.search(r"_S(\d+)\.mp4$", f.get("name", ""), re.IGNORECASE)
+        for item in result.get("files", []):
+            match = re.search(r"_S(\d+)\.mp4$", item.get("name", ""), re.IGNORECASE)
             if match:
                 numbers.append(int(match.group(1)))
-        return max(numbers, default=0) + 1
-    except Exception:
-        return 1
-
+        page_token = result.get("nextPageToken")
+        if not page_token:
+            break
+    return max(numbers, default=0) + 1
 class ZoomStreamMedia(MediaUpload):
     def __init__(self, zoom: ZoomClient, url: str, size: int, chunksize: int, mimetype: str = "video/mp4"):
         self._zoom = zoom
@@ -250,7 +270,15 @@ def _is_retryable_http_error(exc: HttpError) -> bool:
         return b"rateLimitExceeded" in content or b"userRateLimitExceeded" in content
     return False
 
-def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, description: str, token_path: Path) -> str:
+def _initiate_resumable_upload(
+    creds,
+    folder_id: str,
+    name: str,
+    size: int,
+    description: str,
+    token_path: Path,
+    app_properties: Optional[dict[str, str]] = None,
+) -> str:
     """
     Start a Google Drive resumable upload session and return the upload URI.
     Uses the requests library directly for reliable HTTP 308 handling.
@@ -272,16 +300,19 @@ def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, desc
         "X-Upload-Content-Type": "video/mp4",
         "X-Upload-Content-Length": str(size),
     }
-    metadata = {
+    metadata: dict = {
         "name": name,
         "parents": [folder_id],
         "description": description,
         "copyRequiresWriterPermission": True,
     }
-    
+    if app_properties:
+        metadata["appProperties"] = dict(app_properties)
+
     def do_post():
         return requests.post(
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,webViewLink",
+            "https://www.googleapis.com/upload/drive/v3/files"
+            f"?uploadType=resumable&supportsAllDrives=true&fields={DRIVE_FILE_METADATA_FIELDS}",
             headers=headers,
             json=metadata,
             timeout=30,
@@ -305,22 +336,89 @@ def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, desc
     return location
 
 
-def _query_resume_offset(upload_uri: str) -> int:
-    """Ask Drive how many bytes it has received so far (for crash recovery)."""
+def _query_resume_offset(upload_uri: str, total_size: int, access_token: str) -> int:
+    """Ask Drive how many bytes it has acknowledged after an ambiguous chunk response."""
     resp = requests.put(
         upload_uri,
-        headers={"Content-Range": "bytes */*", "Content-Length": "0"},
+        headers={"Authorization": f"Bearer {access_token}", "Content-Range": f"bytes */{total_size}", "Content-Length": "0"},
         timeout=30,
     )
     if resp.status_code == 308:
         range_hdr = resp.headers.get("Range", "")
         if range_hdr:
-            return int(range_hdr.split("-")[1]) + 1
+            match = re.search(r"-\s*(\d+)$", range_hdr.strip())
+            if not match:
+                raise RuntimeError(f"Drive returned malformed Range header: {range_hdr!r}")
+            return int(match.group(1)) + 1
         return 0
     if resp.status_code in (200, 201):
         return -1  # already complete
     raise RuntimeError(f"Unexpected status querying resume offset: {resp.status_code}")
 
+
+def _recover_completed_upload(
+    drive,
+    folder_id: str,
+    name: str,
+    response_data: Optional[dict] = None,
+    expected_size: Optional[int] = None,
+    expected_operation_id: Optional[str] = None,
+) -> dict:
+    """Retrieve and validate completed file metadata; confirm ownership appProperties before marking created."""
+    metadata = None
+    file_id = response_data.get("id") if isinstance(response_data, dict) else None
+    if file_id:
+        metadata = drive.files().get(
+            fileId=file_id, fields=DRIVE_FILE_METADATA_FIELDS,
+            supportsAllDrives=True,
+        ).execute(num_retries=3)
+    else:
+        found = find_file(drive, folder_id, name)
+        if found and found.get("id"):
+            metadata = drive.files().get(
+                fileId=found["id"], fields=DRIVE_FILE_METADATA_FIELDS,
+                supportsAllDrives=True,
+            ).execute(num_retries=3)
+    if not metadata or not metadata.get("id"):
+        raise RuntimeError(
+            f"Drive upload session completed, but file metadata for {name!r} could not be recovered; completion remains unknown."
+        )
+    if metadata.get("trashed"):
+        raise RuntimeError(f"Drive reports completed file {metadata['id']} is trashed.")
+    if metadata.get("name") and metadata["name"] != name:
+        raise RuntimeError(f"Drive returned unexpected completed file name {metadata['name']!r}.")
+    parents = metadata.get("parents") or []
+    if folder_id not in parents:
+        raise RuntimeError(f"Completed file {metadata['id']} is not verified in the requested destination folder.")
+    if expected_size is not None and metadata.get("size") is not None and int(metadata["size"]) != int(expected_size):
+        raise RuntimeError(
+            f"Completed file size mismatch for {metadata['id']}: expected {expected_size}, got {metadata['size']}."
+        )
+
+    ownership_confirmed = False
+    if expected_operation_id:
+        app_props = metadata.get("appProperties")
+        if isinstance(app_props, dict):
+            ownership_confirmed = (
+                app_props.get(OWNERSHIP_MARKER_KEY) == OWNERSHIP_MARKER_VALUE
+                and app_props.get(OPERATION_ID_KEY) == expected_operation_id
+                and app_props.get(DESTINATION_FOLDER_KEY) == folder_id
+            )
+    if not ownership_confirmed:
+        log.warning(
+            "Drive file %s (%s) completed without matching appProperties ownership metadata; "
+            "refusing to grant newly-created ownership authority.",
+            metadata.get("id"),
+            name,
+        )
+
+    return {
+        **metadata,
+        "existing": not ownership_confirmed,
+        "created": ownership_confirmed,
+        "ownership_verified": ownership_confirmed,
+        "operation_id": expected_operation_id if ownership_confirmed else None,
+    }
 
 def upload_recording(
     drive,
@@ -329,7 +427,7 @@ def upload_recording(
     folder: dict,
     session_num: int,
     bot: Optional["TelegramBot"] = None,
-    shutdown_requested: bool = False,
+    shutdown_requested=False,
 ) -> Optional[dict]:
     """
     Stream a Zoom recording directly into Google Drive using a pure-requests
@@ -345,23 +443,45 @@ def upload_recording(
 
     existing = find_file(drive, folder_id, name)
     if existing:
+        metadata = drive.files().get(
+            fileId=existing["id"],
+            fields=DRIVE_FILE_METADATA_FIELDS,
+            supportsAllDrives=True,
+        ).execute(num_retries=3)
+        if not metadata.get("id") or metadata.get("trashed"):
+            raise RuntimeError(f"Existing Drive file {existing['id']} is missing or trashed.")
+        if metadata.get("name") != name:
+            raise RuntimeError(f"Drive returned an unexpected filename for existing ID {existing['id']}.")
+        if folder_id not in (metadata.get("parents") or []):
+            raise RuntimeError(f"Existing Drive file {existing['id']} is not verified in destination {folder_id}.")
+        if rec.file_size and metadata.get("size") and int(metadata["size"]) != int(rec.file_size):
+            raise RuntimeError(
+                f"Existing file {name!r} has a different size from the Zoom recording; refusing to reuse it."
+            )
         print(f"  = Already in Drive folder as {name!r}; not uploading again.")
-        # Hand the existing file back (flagged) so the docx link can still be
-        # added, e.g. when a previous run uploaded fine but the docx step failed.
-        return {**existing, "existing": True}
-
+        return {
+            **metadata,
+            "existing": True,
+            "created": False,
+            "ownership_verified": False,
+            "ownership_proof": None,
+        }
     size = rec.file_size or zoom.get_content_length(rec.download_url)
     if size <= 0:
         raise ZoomError("Recording reports 0 bytes.")
 
     description = f"Zoom meeting {rec.meeting_id} | host {rec.host_email}"
+    operation_id = uuid.uuid4().hex
+    app_properties = build_drive_app_properties(operation_id, folder_id)
 
     # We need the raw OAuth credentials object to generate bearer tokens.
     creds = _load_google_credentials(folder)
     token_path = folder["token_file"] if folder and "token_file" in folder else config.GOOGLE_OAUTH_TOKEN_FILE
 
     # ── Initiate resumable upload session ──────────────────────────────────
-    upload_uri = _initiate_resumable_upload(creds, folder_id, name, size, description, token_path)
+    upload_uri = _initiate_resumable_upload(
+        creds, folder_id, name, size, description, token_path, app_properties=app_properties
+    )
     log.debug("Resumable upload URI obtained for %s", name)
 
     chunk_size = config.UPLOAD_CHUNK_SIZE
@@ -435,18 +555,80 @@ def upload_recording(
         zoom_resp = zoom.open_download(rec.download_url, start=start)
         return zoom_resp
 
+    def _shutdown_now() -> bool:
+        return bool(shutdown_requested() if callable(shutdown_requested) else shutdown_requested)
+
+    def _reconcile_after_ambiguous_response(reopen_zoom: bool = True) -> Optional[dict]:
+        nonlocal offset, failures
+        while True:
+            try:
+                if creds.expired or not creds.token:
+                    creds.refresh(GoogleAuthRequest())
+                    token_path.parent.mkdir(parents=True, exist_ok=True)
+                    token_path.write_text(creds.to_json(), encoding="utf-8")
+                confirmed = _query_resume_offset(upload_uri, size, creds.token)
+                if confirmed == -1:
+                    return _recover_completed_upload(
+                        drive,
+                        folder_id,
+                        name,
+                        expected_size=size,
+                        expected_operation_id=operation_id,
+                    )
+                if confirmed < 0 or confirmed > size:
+                    raise RuntimeError(f"Drive returned invalid resumable offset {confirmed}.")
+                offset = confirmed
+                # During a live retry, reposition Zoom to Drive's acknowledged offset.
+                # The terminal completion probe runs after the Zoom stream has closed
+                # and must not reopen a new download at EOF.
+                if reopen_zoom:
+                    _zoom_stream_at(offset)
+                return None
+            except Exception as exc:
+                if "401" in str(exc) and creds.refresh_token:
+                    try:
+                        creds.refresh(GoogleAuthRequest())
+                        token_path.parent.mkdir(parents=True, exist_ok=True)
+                        token_path.write_text(creds.to_json(), encoding="utf-8")
+                        continue
+                    except Exception as refresh_exc:
+                        exc = refresh_exc
+                failures += 1
+                if failures > config.MAX_RETRIES:
+                    raise RuntimeError(
+                        f"Could not reconcile Drive upload state after {config.MAX_RETRIES} retries; stopping safely."
+                    ) from exc
+                backoff_sleep(failures)
+
+    def _attach_ownership_proof(result_data: dict) -> dict:
+        if result_data.get("created") is True and result_data.get("ownership_verified") is True:
+            created_at = result_data.get("createdTime")
+            if not isinstance(created_at, str) or not created_at.strip():
+                created_at = datetime.now(timezone.utc).isoformat()
+            result_data["ownership_proof"] = create_ownership_proof(
+                file_id=str(result_data["id"]),
+                operation_id=operation_id,
+                destination_folder_id=folder_id,
+                created_at=created_at,
+            )
+        else:
+            result_data["ownership_proof"] = None
+        return result_data
+
     try:
         _zoom_stream_at(0)
         _send_progress(0)   # send the initial "0%" progress message
 
         while offset < size:
             # Check for shutdown signal
-            if shutdown_requested:
+            if _shutdown_now():
                 log.info("Upload interrupted by shutdown signal at offset %d/%d", offset, size)
                 return None
             # Refresh token if it has expired
             if creds.expired or not creds.token:
                 creds.refresh(GoogleAuthRequest())
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                token_path.write_text(creds.to_json(), encoding="utf-8")
 
             chunk_end = min(offset + chunk_size, size) - 1  # inclusive
             actual_chunk = chunk_end - offset + 1
@@ -495,66 +677,88 @@ def upload_recording(
                 log.warning("Drive PUT network error: %s", exc)
                 failures += 1
                 if failures > config.MAX_RETRIES:
-                    raise
+                    raise RuntimeError("Drive upload retry limit exhausted after a network error.") from exc
                 backoff_sleep(failures)
-                # Re-query where Drive got to
-                try:
-                    offset = _query_resume_offset(upload_uri)
-                    if offset < 0:
-                        break  # somehow complete
-                    _zoom_stream_at(offset)
-                except Exception:
-                    pass
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return _attach_ownership_proof(completed)
                 continue
-
             status_code = put_resp.status_code
 
             if status_code in (200, 201):
-                # Upload complete
-                offset = size
                 failures = 0
-                data = put_resp.json()
+                try:
+                    response_data = put_resp.json()
+                except (ValueError, json.JSONDecodeError) as exc:
+                    raise RuntimeError("Drive reported completion with invalid response metadata.") from exc
+                data = _recover_completed_upload(
+                    drive,
+                    folder_id,
+                    name,
+                    response_data=response_data,
+                    expected_size=size,
+                    expected_operation_id=operation_id,
+                )
                 print(f"\r  Uploading: 100.0%  ({human_size(size)} / {human_size(size)})", flush=True)
                 elapsed = max(time.time() - started, 0.001)
                 print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
-                _send_progress(size, final=True)   # ← edit to ✅ complete
-                return data
+                _send_progress(size, final=True)
+                return _attach_ownership_proof(data)
 
             elif status_code == 308:
-                # Resume Incomplete — Drive acknowledges this chunk
+                # Resume Incomplete — the server's Range header is authoritative.
                 failures = 0
                 range_hdr = put_resp.headers.get("Range", "")
                 if range_hdr:
-                    offset = int(range_hdr.split("-")[1]) + 1
+                    match = re.search(r"-\s*(\d+)$", range_hdr.strip())
+                    if not match:
+                        raise RuntimeError(f"Drive returned malformed Range header: {range_hdr!r}")
+                    new_offset = int(match.group(1)) + 1
                 else:
-                    offset += actual_chunk
+                    new_offset = 0
+                if new_offset < 0 or new_offset > size:
+                    raise RuntimeError(f"Drive returned invalid acknowledged offset {new_offset}.")
+                previous_offset = offset
+                offset = new_offset
+                if offset != previous_offset + actual_chunk:
+                    _zoom_stream_at(offset)
                 pct = offset / size * 100
                 print(f"\r  Uploading: {pct:5.1f}%  ({human_size(offset)} / {human_size(size)})", end="", flush=True)
-                _maybe_update_progress(offset)     # ← throttled Telegram edit
+                _maybe_update_progress(offset)
 
-            elif status_code in (500, 502, 503, 504):
+            elif status_code == 401:
+                failures += 1
+                if not creds.refresh_token or failures > config.MAX_RETRIES:
+                    raise RuntimeError("Drive rejected the upload token and it could not be refreshed safely.")
+                log.warning("Drive rejected the upload token; refreshing and reconciling the resumable offset.")
+                creds.refresh(GoogleAuthRequest())
+                token_path.parent.mkdir(parents=True, exist_ok=True)
+                token_path.write_text(creds.to_json(), encoding="utf-8")
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return _attach_ownership_proof(completed)
+
+            elif status_code in (408, 429, 500, 502, 503, 504):
                 failures += 1
                 if failures > config.MAX_RETRIES:
-                    raise RuntimeError(f"Drive returned HTTP {status_code} {config.MAX_RETRIES} times; aborting.")
-                log.warning("Drive transient error HTTP %d; will resume (attempt %d).", status_code, failures)
-                backoff_sleep(failures)
-                try:
-                    new_offset = _query_resume_offset(upload_uri)
-                    if new_offset < 0:
-                        break  # complete
-                    if new_offset != offset:
-                        log.debug("Drive resume offset corrected %d -> %d", offset, new_offset)
-                        offset = new_offset
-                        _zoom_stream_at(offset)
-                except Exception:
-                    pass
-
-            elif status_code == 429:
-                failures += 1
-                retry_after = float(put_resp.headers.get("Retry-After", 0))
-                log.warning("Drive rate-limited (429); backing off.")
+                    raise RuntimeError(
+                        f"Drive returned HTTP {status_code}; upload retry limit ({config.MAX_RETRIES}) exhausted."
+                    )
+                retry_after = 0.0
+                if status_code == 429:
+                    try:
+                        retry_after = max(0.0, float(put_resp.headers.get("Retry-After", 0)))
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                log.warning("Drive returned ambiguous HTTP %d; reconciling server offset (attempt %d).",
+                            status_code, failures)
                 backoff_sleep(failures, retry_after)
-
+                completed = _reconcile_after_ambiguous_response()
+                if completed:
+                    _send_progress(size, final=True)
+                    return _attach_ownership_proof(completed)
             else:
                 raise RuntimeError(
                     f"Drive upload failed with unexpected HTTP {status_code}: {put_resp.text[:300]}"
@@ -567,9 +771,18 @@ def upload_recording(
             except Exception:
                 pass
 
-    # Should not reach here unless offset == size without a 200/201
+    # A 308 at the advertised file size is still not proof of completion.
+    # Reconcile through the same authenticated path used for ambiguous responses:
+    # it supplies size/token, refreshes a rejected token, and only returns a file
+    # after Drive reports that the session is complete.
+    result = _reconcile_after_ambiguous_response(reopen_zoom=False)
+    if result is None:
+        raise RuntimeError(
+            f"Drive upload reached local EOF but the resumable session is not complete "
+            f"(server offset {offset}/{size})."
+        )
     elapsed = max(time.time() - started, 0.001)
     print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
     _send_progress(size, final=True)
-    return None
+    return _attach_ownership_proof(result)
 

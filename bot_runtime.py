@@ -17,9 +17,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import config
+from backup_restore import RestoreOutcome, recover_incomplete_restore
 from telegram_bot import TelegramBot
 from state import StateStore
-from utils import setup_logging
+from utils import SingleInstanceError, setup_logging, single_instance_lock
 from standard_upload import run_pipeline
 from multi_upload import (
     _handle_multi, _handle_multi_rec_select, _handle_multi_toggle,
@@ -28,7 +29,7 @@ from multi_upload import (
 from undo_admin import (
     _handle_undo_list, _handle_undo_ask, _handle_undo_yes,
     _handle_status, _handle_stats, _handle_reset,
-    _handle_backup, _handle_restore_from_telegram
+    _handle_backup, _handle_restore_from_telegram, _handle_reset_yes
 )
 
 log = logging.getLogger("zoom_to_drive")
@@ -77,7 +78,7 @@ def _create_webhook_app(bot: "TelegramBot"):
     def webhook(bot_token):
         """Handle incoming Telegram webhook updates."""
         # Verify bot token matches
-        if bot_token != bot.token:
+        if not bot.token or not hmac.compare_digest(bot_token, bot.token):
             log.warning("Webhook received with invalid token")
             abort(403)
 
@@ -90,9 +91,9 @@ def _create_webhook_app(bot: "TelegramBot"):
 
         # Process the update
         try:
-            update = request.get_json()
-            if not update:
-                log.warning("Webhook received empty update")
+            update = request.get_json(silent=True)
+            if not isinstance(update, dict):
+                log.warning("Webhook received empty or invalid update")
                 return jsonify({"status": "error"}), 400
 
             # Queue the update for processing
@@ -104,6 +105,23 @@ def _create_webhook_app(bot: "TelegramBot"):
         except Exception as exc:
             log.error("Error processing webhook update: %s", exc)
             return jsonify({"status": "error"}), 500
+
+    @app.route("/livez", methods=["GET"])
+    def livez():
+        """Lightweight liveness probe in webhook mode."""
+        return jsonify({"status": "alive", "mode": "webhook"}), 200
+
+    @app.route("/readyz", methods=["GET"])
+    def readyz():
+        """Readiness probe validating config, HMAC secret, routing, and storage."""
+        from health_check import _format_check_results, evaluate_readiness
+
+        ready, checks = evaluate_readiness()
+        return jsonify({
+            "status": "ready" if ready else "not_ready",
+            "mode": "webhook",
+            "checks": _format_check_results(checks),
+        }), (200 if ready else 503)
 
     @app.route("/health", methods=["GET"])
     def health():
@@ -132,7 +150,121 @@ def _run_webhook_server(app, host: str, port: int):
         log.error("Webhook server error: %s", exc)
 
 
-def bot_mode(dry_run: bool = False) -> None:
+def _dispatch_bot_command(
+    bot: "TelegramBot",
+    cmd: str,
+    arg: object,
+    dry_run: bool = False,
+    min_size: Optional[int] = None,
+    max_size: Optional[int] = None,
+) -> None:
+    """Dispatch one already-authorized (command, arg) tuple to its handler."""
+    days = arg if isinstance(arg, int) else config.LOOKBACK_DAYS
+
+    if cmd == "run":
+        uploaded, skipped, failed = run_pipeline(bot, days, dry_run=dry_run,
+                                                  min_size=min_size, max_size=max_size,
+                                                  shutdown_requested=lambda: _shutdown_requested)
+        emoji = "✅" if not failed else "⚠️"
+        if dry_run:
+            bot.send_message(
+                f"{emoji} <b>Dry-run complete.</b>\n\n"
+                f"• Would upload: <b>{uploaded}</b>\n"
+                f"• Would skip:  <b>{skipped}</b>\n"
+                f"• Failed:   <b>{failed}</b>\n\n"
+                "Send /run to perform actual uploads, or /help for options."
+            )
+        else:
+            bot.send_message(
+                f"{emoji} <b>Run complete.</b>\n\n"
+                f"• Uploaded: <b>{uploaded}</b>\n"
+                f"• Skipped:  <b>{skipped}</b>\n"
+                f"• Failed:   <b>{failed}</b>\n\n"
+                "Send /run to start another run, or /help for options."
+            )
+
+    elif cmd == "run_dry":
+        uploaded, skipped, failed = run_pipeline(bot, days, dry_run=True,
+                                                  min_size=min_size, max_size=max_size,
+                                                  shutdown_requested=lambda: _shutdown_requested)
+        emoji = "✅" if not failed else "⚠️"
+        bot.send_message(
+            f"{emoji} <b>Dry-run complete.</b>\n\n"
+            f"• Would upload: <b>{uploaded}</b>\n"
+            f"• Would skip:  <b>{skipped}</b>\n"
+            f"• Failed:   <b>{failed}</b>\n\n"
+            "Send /run to perform actual uploads, or /help for options."
+        )
+
+    elif cmd == "undo_list":
+        _handle_undo_list(bot)
+
+    elif cmd == "undo_ask":
+        _handle_undo_ask(bot, str(arg))
+
+    elif cmd == "undo_yes":
+        _handle_undo_yes(bot, str(arg))
+
+    elif cmd == "undo_no":
+        bot.send_message("👍 Cancelled — nothing was changed.")
+
+    elif cmd == "multi":
+        days_arg = arg if isinstance(arg, int) else config.LOOKBACK_DAYS
+        _handle_multi(bot, dry_run=dry_run, days=days_arg)
+
+    elif cmd == "multi_rec_select":
+        _handle_multi_rec_select(bot, str(arg))
+
+    elif cmd == "multi_toggle":
+        _handle_multi_toggle(bot, str(arg))
+
+    elif cmd == "multi_upload":
+        _handle_multi_upload(bot)
+
+    elif cmd == "multi_cancel":
+        _handle_multi_cancel(bot)
+
+    elif cmd == "status":
+        _handle_status(bot)
+
+    elif cmd == "stats":
+        _handle_stats(bot)
+
+    elif cmd == "reset":
+        _handle_reset(bot)
+
+    elif cmd == "reset_yes":
+        _handle_reset_yes(bot)
+
+    elif cmd == "reset_no":
+        bot.send_message("👍 Cancelled — processed state was not changed.")
+
+    elif cmd == "backup":
+        _handle_backup(bot)
+
+    elif cmd == "restore":
+        file_id, filename = arg
+        _handle_restore_from_telegram(bot, file_id, filename)
+
+    elif cmd == "help":
+        bot.send_message(
+            "📖 <b>Commands</b>\n\n"
+            "• /run — fetch & process last 7 days\n"
+            "• /run 30 — fetch & process last N days\n"
+            "• /run --dry — dry-run (no uploads)\n"
+            "• /multi — pick a recording (last 7 days) and upload to multiple folders\n"
+            "• /multi 14 — same, looking back 14 days\n"
+            "• /undo — undo a recent upload + docx link\n"
+            "• /status — how many recordings processed\n"
+            "• /stats — detailed statistics\n"
+            "• /reset — clear processed.json\n"
+            "• /backup — download state backup\n"
+            "• /restore — upload backup file to restore state\n"
+            "• /help — this message"
+        )
+
+
+def bot_mode(dry_run: bool = False) -> int:
     """
     Persistent always-on bot loop.
     Waits for Telegram commands and runs the pipeline on demand.
@@ -142,7 +274,43 @@ def bot_mode(dry_run: bool = False) -> None:
     signal.signal(signal.SIGTERM, _request_shutdown)
     signal.signal(signal.SIGINT, _request_shutdown)
 
-    bot = TelegramBot(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID)
+    bot = TelegramBot(
+        config.TELEGRAM_BOT_TOKEN,
+        config.TELEGRAM_CHAT_ID,
+        config.TELEGRAM_AUTHORIZED_USER_IDS,
+    )
+    if not bot.has_valid_authorization():
+        log.error(
+            "Telegram authorization configuration is missing or invalid; "
+            "all incoming commands, documents, and callbacks will be denied."
+        )
+
+    storage_ok, storage_msg = config.verify_persistent_storage(config.STATE_FILE.parent)
+    if not storage_ok:
+        log.error("Storage verification failed: %s", storage_msg)
+        bot.send_message(f"❌ <b>Storage verification failed:</b> {storage_msg}")
+        return 1
+
+    try:
+        with single_instance_lock(config.STATE_FILE.parent):
+            return _run_locked_bot_mode(bot, dry_run=dry_run)
+    except SingleInstanceError as exc:
+        log.error("%s", exc)
+        return 1
+
+
+def _run_locked_bot_mode(bot: "TelegramBot", *, dry_run: bool = False) -> int:
+    """Run startup recovery and main bot loop while holding the exclusive DATA_DIR lock."""
+    # Recover any incomplete restore transaction before accepting commands or starting HTTP handlers.
+    recovery = recover_incomplete_restore(config.STATE_FILE, config.UNDO_FILE)
+    if recovery.outcome == RestoreOutcome.RECOVERY_REQUIRED:
+        if recovery.ok:
+            log.warning("Startup restore recovery completed (%s): %s", recovery.recovered_action, recovery.message)
+            bot.send_message(f"⚠️ <b>Startup recovery completed:</b> {recovery.message}")
+        else:
+            log.error("Startup restore recovery failed: %s (%s)", recovery.message, recovery.detail)
+            bot.send_message(f"❌ <b>Startup recovery failed:</b> {recovery.message}")
+            return 1
 
     # Get size filters from config
     min_size = config.MIN_RECORDING_SIZE_MB if config.MIN_RECORDING_SIZE_MB > 0 else None
@@ -154,7 +322,7 @@ def bot_mode(dry_run: bool = False) -> None:
         if not config.TELEGRAM_WEBHOOK_URL:
             log.error("TELEGRAM_USE_WEBHOOK is True but TELEGRAM_WEBHOOK_URL is not set")
             bot.send_message("❌ <b>Configuration error:</b> TELEGRAM_WEBHOOK_URL not set for webhook mode")
-            return
+            return 1
 
         # Create and start Flask webhook server
         webhook_app = _create_webhook_app(bot)
@@ -185,7 +353,7 @@ def bot_mode(dry_run: bool = False) -> None:
                 log.info("Starting background health check server on port %d", port_num)
                 health_thread = threading.Thread(
                     target=_run_health_server,
-                    args=("0.0.0.0", port_num),
+                    args=(config.WEBHOOK_HOST, port_num),
                     daemon=True
                 )
                 health_thread.start()
@@ -235,7 +403,7 @@ def bot_mode(dry_run: bool = False) -> None:
                     bot.send_message(f"⏰ <b>Scheduled run triggered</b> at {scheduled_time}")
                     uploaded, skipped, failed = run_pipeline(bot, config.LOOKBACK_DAYS, dry_run=dry_run,
                                                            min_size=min_size, max_size=max_size,
-                                                           shutdown_requested=_shutdown_requested)
+                                                           shutdown_requested=lambda: _shutdown_requested)
                     emoji = "✅" if not failed else "⚠️"
                     bot.send_message(
                         f"{emoji} <b>Scheduled run complete.</b>\n\n"
@@ -264,104 +432,7 @@ def bot_mode(dry_run: bool = False) -> None:
                 log.info("Bot mode stopping due to shutdown signal.")
                 break
 
-            days = arg if isinstance(arg, int) else config.LOOKBACK_DAYS
-
-            if cmd == "run":
-                uploaded, skipped, failed = run_pipeline(bot, days, dry_run=dry_run,
-                                                          min_size=min_size, max_size=max_size,
-                                                          shutdown_requested=_shutdown_requested)
-                emoji = "✅" if not failed else "⚠️"
-                if dry_run:
-                    bot.send_message(
-                        f"{emoji} <b>Dry-run complete.</b>\n\n"
-                        f"• Would upload: <b>{uploaded}</b>\n"
-                        f"• Would skip:  <b>{skipped}</b>\n"
-                        f"• Failed:   <b>{failed}</b>\n\n"
-                        "Send /run to perform actual uploads, or /help for options."
-                    )
-                else:
-                    bot.send_message(
-                        f"{emoji} <b>Run complete.</b>\n\n"
-                        f"• Uploaded: <b>{uploaded}</b>\n"
-                        f"• Skipped:  <b>{skipped}</b>\n"
-                        f"• Failed:   <b>{failed}</b>\n\n"
-                        "Send /run to start another run, or /help for options."
-                    )
-
-            elif cmd == "run_dry":
-                uploaded, skipped, failed = run_pipeline(bot, days, dry_run=True,
-                                                          min_size=min_size, max_size=max_size,
-                                                          shutdown_requested=_shutdown_requested)
-                emoji = "✅" if not failed else "⚠️"
-                bot.send_message(
-                    f"{emoji} <b>Dry-run complete.</b>\n\n"
-                    f"• Would upload: <b>{uploaded}</b>\n"
-                    f"• Would skip:  <b>{skipped}</b>\n"
-                    f"• Failed:   <b>{failed}</b>\n\n"
-                    "Send /run to perform actual uploads, or /help for options."
-                )
-
-            elif cmd == "undo_list":
-                _handle_undo_list(bot)
-
-            elif cmd == "undo_ask":
-                _handle_undo_ask(bot, str(arg))
-
-            elif cmd == "undo_yes":
-                _handle_undo_yes(bot, str(arg))
-
-            elif cmd == "undo_no":
-                bot.send_message("👍 Cancelled — nothing was changed.")
-
-            elif cmd == "multi":
-                days_arg = arg if isinstance(arg, int) else config.LOOKBACK_DAYS
-                _handle_multi(bot, dry_run=dry_run, days=days_arg)
-
-            elif cmd == "multi_rec_select":
-                _handle_multi_rec_select(bot, str(arg))
-
-            elif cmd == "multi_toggle":
-                _handle_multi_toggle(bot, str(arg))
-
-            elif cmd == "multi_upload":
-                _handle_multi_upload(bot)
-
-            elif cmd == "multi_cancel":
-                _handle_multi_cancel(bot)
-
-            elif cmd == "status":
-                _handle_status(bot)
-
-            elif cmd == "stats":
-                _handle_stats(bot)
-
-            elif cmd == "reset":
-                _handle_reset(bot)
-
-            elif cmd == "backup":
-                _handle_backup(bot)
-
-            elif cmd == "restore":
-                # arg is (file_id, filename)
-                file_id, filename = arg
-                _handle_restore_from_telegram(bot, file_id, filename)
-
-            elif cmd == "help":
-                bot.send_message(
-                    "📖 <b>Commands</b>\n\n"
-                    "• /run — fetch & process last 7 days\n"
-                    "• /run 30 — fetch & process last N days\n"
-                    "• /run --dry — dry-run (no uploads)\n"
-                    "• /multi — pick a recording (last 7 days) and upload to multiple folders\n"
-                    "• /multi 14 — same, looking back 14 days\n"
-                    "• /undo — undo a recent upload + docx link\n"
-                    "• /status — how many recordings processed\n"
-                    "• /stats — detailed statistics\n"
-                    "• /reset — clear processed.json\n"
-                    "• /backup — download state backup\n"
-                    "• /restore — upload backup file to restore state\n"
-                    "• /help — this message"
-                )
+            _dispatch_bot_command(bot, cmd, arg, dry_run=dry_run, min_size=min_size, max_size=max_size)
 
     except KeyboardInterrupt:
         bot.send_message("🔴 <b>Bot is shutting down.</b> Goodbye!")
@@ -383,6 +454,7 @@ def bot_mode(dry_run: bool = False) -> None:
             log.info("Cleaning up webhook...")
             bot.delete_webhook()
             log.info("Webhook deleted.")
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -401,28 +473,44 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     if args.bot:
-        bot_mode(dry_run=args.dry_run)
-        return 0
+        return bot_mode(dry_run=args.dry_run)
 
-    # ── One-shot terminal mode (original behaviour) ───────────────────────
-    # Register signal handlers for graceful shutdown
-    signal.signal(signal.SIGTERM, _request_shutdown)
-    signal.signal(signal.SIGINT, _request_shutdown)
+    try:
+        with single_instance_lock(config.STATE_FILE.parent):
+            recovery = recover_incomplete_restore(config.STATE_FILE, config.UNDO_FILE)
+            if recovery.outcome == RestoreOutcome.RECOVERY_REQUIRED:
+                if recovery.ok:
+                    log.warning("Startup restore recovery completed (%s): %s", recovery.recovered_action, recovery.message)
+                else:
+                    log.error("Startup restore recovery failed: %s (%s)", recovery.message, recovery.detail)
+                    return 1
 
-    bot = TelegramBot(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_CHAT_ID)
+            # ── One-shot terminal mode (original behaviour) ───────────────────────
+            # Register signal handlers for graceful shutdown
+            signal.signal(signal.SIGTERM, _request_shutdown)
+            signal.signal(signal.SIGINT, _request_shutdown)
 
-    # Get size filters from config or command line
-    min_size = args.min_size if args.min_size else (config.MIN_RECORDING_SIZE_MB if config.MIN_RECORDING_SIZE_MB > 0 else None)
-    max_size = args.max_size if args.max_size else (config.MAX_RECORDING_SIZE_MB if config.MAX_RECORDING_SIZE_MB > 0 else None)
+            bot = TelegramBot(
+                config.TELEGRAM_BOT_TOKEN,
+                config.TELEGRAM_CHAT_ID,
+                config.TELEGRAM_AUTHORIZED_USER_IDS,
+            )
 
-    uploaded, skipped, failed = run_pipeline(bot, args.days, dry_run=args.dry_run,
-                                            filter_topic=args.filter_topic,
-                                            filter_from=args.filter_from,
-                                            filter_to=args.filter_to,
-                                            min_size=min_size, max_size=max_size,
-                                            shutdown_requested=_shutdown_requested)
-    print(f"Done. Uploaded: {uploaded} | Skipped: {skipped} | Failed: {failed}")
-    return 1 if failed else 0
+            # Get size filters from config or command line
+            min_size = args.min_size if args.min_size else (config.MIN_RECORDING_SIZE_MB if config.MIN_RECORDING_SIZE_MB > 0 else None)
+            max_size = args.max_size if args.max_size else (config.MAX_RECORDING_SIZE_MB if config.MAX_RECORDING_SIZE_MB > 0 else None)
+
+            uploaded, skipped, failed = run_pipeline(bot, args.days, dry_run=args.dry_run,
+                                                    filter_topic=args.filter_topic,
+                                                    filter_from=args.filter_from,
+                                                    filter_to=args.filter_to,
+                                                    min_size=min_size, max_size=max_size,
+                                                    shutdown_requested=lambda: _shutdown_requested)
+            print(f"Done. Uploaded: {uploaded} | Skipped: {skipped} | Failed: {failed}")
+            return 1 if failed else 0
+    except SingleInstanceError as exc:
+        log.error("%s", exc)
+        return 1
 
 
 if __name__ == "__main__":

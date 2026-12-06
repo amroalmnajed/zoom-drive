@@ -7,8 +7,21 @@ service_account.json
 # Local runtime state & logs
 processed.json
 undo_history.json
+processed_pre_reset_*.json
+.restore_tx/
+.restore_tx_journal.json
+.bot_runtime.lock
 *.log
 processed.tmp
+
+# Coverage and local test/security output artifacts
+.coverage
+.coverage.*
+htmlcov/
+coverage-results.txt
+test-results*.txt
+bandit-report.json
+.pytest_cache/
 
 # Python build / venv
 __pycache__/
