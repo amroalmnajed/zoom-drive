@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 import config
+from utils import atomic_write_json, get_state_io_lock
 
 log = logging.getLogger("zoom_to_drive")
 
@@ -17,27 +17,25 @@ class StateStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._data: dict[str, dict] = {}
-        if path.exists():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self._data = loaded
-                else:
-                    log.error("State file %s is not a JSON object; refusing to overwrite it.", path)
-                    raise ValueError("processed state must be a JSON object")
-            except (json.JSONDecodeError, OSError) as exc:
-                log.error("Could not read %s (%s); refusing unsafe empty-state writes.", path, exc)
-                raise
+        with get_state_io_lock(path.parent):
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        self._data = loaded
+                    else:
+                        log.error("State file %s is not a JSON object; refusing to overwrite it.", path)
+                        raise ValueError("processed state must be a JSON object")
+                except (json.JSONDecodeError, OSError) as exc:
+                    log.error("Could not read %s (%s); refusing unsafe empty-state writes.", path, exc)
+                    raise
 
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat()
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        atomic_write_json(self.path, self._data)
 
     def get(self, key: str) -> dict | None:
         entry = self._data.get(key)
@@ -49,10 +47,25 @@ class StateStore:
         dest = destinations.get(destination_key) if isinstance(destinations, dict) else None
         return dict(dest) if isinstance(dest, dict) else None
 
-    def should_hide(self, key: str) -> bool:
-        """Hide legacy completed entries or recordings whose known destinations are all verified."""
+    def requires_manual_reconciliation(self, key: str) -> bool:
+        """Return True when restored legacy state lacks verifiable destination/session metadata."""
         entry = self._data.get(key)
         if not isinstance(entry, dict):
+            return False
+        if entry.get("status") == "manual_reconciliation":
+            return True
+        destinations = entry.get("_destinations")
+        return isinstance(destinations, dict) and any(
+            isinstance(value, dict) and value.get("status") == "manual_reconciliation"
+            for value in destinations.values()
+        )
+
+    def should_hide(self, key: str) -> bool:
+        """Hide verified entries, while never hiding unauthenticated/revalidation-pending entries."""
+        entry = self._data.get(key)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("status") in ("needs_revalidation", "manual_reconciliation"):
             return False
         destinations = entry.get("_destinations")
         expected = entry.get("_expected_grades", [])
@@ -103,6 +116,33 @@ class StateStore:
         entry["at"] = self._now()
         self._save()
 
+    @staticmethod
+    def _summarize_destinations(entry: dict, *, fallback_status: str = "failed") -> str:
+        """Compute top-level summary status from per-destination statuses."""
+        destinations = entry.get("_destinations") or {}
+        states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
+        expected = entry.get("_expected_grades", [])
+        verified_grades = {
+            str(name).split(":", 1)[0].upper()
+            for name, value in destinations.items()
+            if isinstance(value, dict) and value.get("status") == "verified"
+        }
+        all_destinations_verified = bool(states) and all(value == "verified" for value in states)
+        complete = (
+            all_destinations_verified
+            and all(str(grade).upper() in verified_grades for grade in expected)
+            if expected else all_destinations_verified
+        )
+        if complete:
+            return "uploaded"
+        if any(value == "verified" for value in states):
+            return "partial"
+        if any(value == "manual_reconciliation" for value in states):
+            return "manual_reconciliation"
+        if any(value == "needs_revalidation" for value in states):
+            return "needs_revalidation"
+        return fallback_status
+
     def mark_destination(self, key: str, destination_key: str, status: str, **info) -> None:
         """Update one Grade/Part independently without overwriting sibling destinations."""
         entry = self._data.setdefault(key, {})
@@ -113,29 +153,8 @@ class StateStore:
             **destinations.get(destination_key, {}),
             "status": status, "at": self._now(), **info,
         }
-        states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
-        expected = entry.get("_expected_grades", [])
-        verified_grades = {
-            str(name).split(":", 1)[0].upper()
-            for name, value in destinations.items()
-            if isinstance(value, dict) and value.get("status") == "verified"
-        }
-        all_destinations_verified = bool(states) and all(value == "verified" for value in states)
-        if expected:
-            complete = (
-                all_destinations_verified
-                and all(str(grade).upper() in verified_grades for grade in expected)
-            )
-        else:
-            complete = all_destinations_verified
-        if complete:
-            entry["status"] = "uploaded"
-        elif any(value == "verified" for value in states):
-            entry["status"] = "partial"
-        elif status == "failed":
-            entry["status"] = "failed"
-        else:
-            entry["status"] = status
+        fallback = "failed" if status == "failed" else status
+        entry["status"] = self._summarize_destinations(entry, fallback_status=fallback)
         entry["at"] = self._now()
         self._save()
 
@@ -153,22 +172,7 @@ class StateStore:
                 if not entry:
                     self._data.pop(key, None)
             else:
-                states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
-                expected = entry.get("_expected_grades", [])
-                verified_grades = {
-                    str(name).split(":", 1)[0].upper()
-                    for name, value in destinations.items()
-                    if isinstance(value, dict) and value.get("status") == "verified"
-                }
-                all_destinations_verified = bool(states) and all(value == "verified" for value in states)
-                complete = (
-                    all_destinations_verified
-                    and all(str(grade).upper() in verified_grades for grade in expected)
-                    if expected else all_destinations_verified
-                )
-                entry["status"] = "uploaded" if complete else (
-                    "partial" if any(value == "verified" for value in states) else "failed"
-                )
+                entry["status"] = self._summarize_destinations(entry, fallback_status="failed")
                 entry["at"] = self._now()
             self._save()
 
@@ -181,18 +185,7 @@ class StateStore:
         if isinstance(destinations, dict) and destinations:
             # A legacy Undo item does not identify a specific Part; preserve
             # all newer destinations and only recalculate the summary.
-            states = [value.get("status") for value in destinations.values() if isinstance(value, dict)]
-            expected = entry.get("_expected_grades", [])
-            verified_grades = {
-                str(name).split(":", 1)[0].upper()
-                for name, value in destinations.items()
-                if isinstance(value, dict) and value.get("status") == "verified"
-            }
-            all_verified = bool(states) and all(value == "verified" for value in states)
-            complete = all_verified and all(str(grade).upper() in verified_grades for grade in expected)
-            entry["status"] = "uploaded" if complete else (
-                "partial" if any(value == "verified" for value in states) else "failed"
-            )
+            entry["status"] = self._summarize_destinations(entry, fallback_status="failed")
             entry["at"] = self._now()
             self._save()
             return

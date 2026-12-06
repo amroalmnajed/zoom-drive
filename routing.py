@@ -106,13 +106,24 @@ def retry_session_for_grade(state_store, recording_key: str, grade: str) -> int 
     """Return the one incomplete stored Session for a Grade, never a newly allocated one."""
     grade = str(grade).upper().strip()
     record = state_store.get(recording_key) or {}
+    if isinstance(record, dict) and record.get("status") == "manual_reconciliation":
+        raise RoutingConfigurationError(
+            f"Recording {recording_key!r} requires manual reconciliation before selecting or allocating a session."
+        )
     destinations = record.get("_destinations", {})
     if not isinstance(destinations, dict):
         raise RoutingConfigurationError(
             f"Invalid destination state for recording {recording_key!r}; refusing a new session number."
         )
     pending = []
-    resumable_statuses = {"uploading", "video_uploaded", "index_pending", "index_updated", "failed"}
+    resumable_statuses = {
+        "uploading",
+        "video_uploaded",
+        "index_pending",
+        "index_updated",
+        "failed",
+        "needs_revalidation",
+    }
     for destination_key, entry in destinations.items():
         if not str(destination_key).upper().startswith(f"{grade}:"):
             continue

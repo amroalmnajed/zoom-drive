@@ -211,31 +211,51 @@ class TestMultiCallbackRouting(unittest.TestCase):
     def test_interpret_multi_rec_and_days(self):
         bot = TelegramBot.__new__(TelegramBot)
         bot.chat_id = "42"
+        bot.authorized_user_ids = "42"
         bot.answer_callback = MagicMock()
+        bot.send_message = MagicMock()
         cb = {
             "callback_query": {
                 "id": "cb1",
-                "from": {"id": "42"},
+                "from": {"id": 42},
+                "message": {"chat": {"id": 42}},
                 "data": "multi_rec:3",
             }
         }
         self.assertEqual(bot._interpret(cb), ("multi_rec_select", "3"))
         msg = {
             "message": {
-                "chat": {"id": "42"},
+                "from": {"id": 42},
+                "chat": {"id": 42},
                 "text": "/multi 14",
             }
         }
         self.assertEqual(bot._interpret(msg), ("multi", 14))
         default = {
             "message": {
-                "chat": {"id": "42"},
+                "from": {"id": 42},
+                "chat": {"id": 42},
                 "text": "/multi",
             }
         }
         cmd, days = bot._interpret(default)
         self.assertEqual(cmd, "multi")
         self.assertEqual(days, telegram_bot.config.LOOKBACK_DAYS)
+
+    def test_rejects_multi_without_user_or_originating_chat(self):
+        bot = TelegramBot.__new__(TelegramBot)
+        bot.chat_id = "-10042"
+        bot.authorized_user_ids = "777"
+        bot.answer_callback = MagicMock()
+        bot.send_message = MagicMock()
+        self.assertIsNone(
+            bot._interpret({"callback_query": {"id": "cb1", "from": {"id": 777}, "data": "multi_rec:3"}})
+        )
+        self.assertIsNone(
+            bot._interpret({"message": {"chat": {"id": -10042}, "text": "/multi 14"}})
+        )
+        bot.answer_callback.assert_not_called()
+        bot.send_message.assert_not_called()
 
 
 if __name__ == "__main__":

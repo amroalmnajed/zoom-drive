@@ -30,37 +30,112 @@ _cached_health_checks = {}
 
 def check_zoom_credentials() -> tuple[bool, str]:
     """Check if Zoom credentials are configured."""
-    if not config.ZOOM_ACCOUNT_ID or not config.ZOOM_CLIENT_ID or not config.ZOOM_CLIENT_SECRET:
+    if (
+        not config.ZOOM_ACCOUNT_ID
+        or not config.ZOOM_CLIENT_ID
+        or not config.ZOOM_CLIENT_SECRET
+        or not config.ZOOM_USER_ID
+    ):
         return False, "Zoom credentials missing"
     return True, "OK"
 
 
 def check_telegram_credentials() -> tuple[bool, str]:
-    """Check if Telegram credentials are configured."""
+    """Check if Telegram credentials and authorization settings are configured."""
     if not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_CHAT_ID:
         return False, "Telegram credentials missing"
+    if config.parse_telegram_chat_id(config.TELEGRAM_CHAT_ID) is None:
+        return False, "Invalid TELEGRAM_CHAT_ID"
+    auth_valid, _, auth_err = config.validate_telegram_authorized_user_ids(
+        config.TELEGRAM_AUTHORIZED_USER_IDS
+    )
+    if not auth_valid:
+        return False, auth_err or "Telegram authorized user IDs missing or invalid"
     return True, "OK"
 
 
 def check_google_credentials() -> tuple[bool, str]:
     """Check if Google Drive credentials are configured."""
     if config.GOOGLE_AUTH_MODE == "oauth":
-        if not config.GOOGLE_OAUTH_CLIENT_FILE.exists() and not config.GOOGLE_OAUTH_TOKEN_FILE.exists():
+        has_folder_tokens = any(
+            f.get("token_file") and Path(f["token_file"]).exists()
+            for f in config.FOLDERS.values()
+        )
+        if (
+            not config.GOOGLE_OAUTH_CLIENT_FILE.exists()
+            and not config.GOOGLE_OAUTH_TOKEN_FILE.exists()
+            and not has_folder_tokens
+        ):
             return False, f"OAuth files not found: {config.GOOGLE_OAUTH_CLIENT_FILE}"
     elif config.GOOGLE_AUTH_MODE == "service_account":
         if not config.GOOGLE_SERVICE_ACCOUNT_FILE.exists():
             return False, f"Service account file not found: {config.GOOGLE_SERVICE_ACCOUNT_FILE}"
+    else:
+        return False, f"Invalid GOOGLE_AUTH_MODE: {config.GOOGLE_AUTH_MODE}"
     return True, "OK"
 
 
+def check_undo_ownership_secret() -> tuple[bool, str]:
+    """Check UNDO_OWNERSHIP_HMAC_SECRET format and weak-pattern validation rules."""
+    ok, _, reason = config.validate_undo_ownership_hmac_secret(config.UNDO_OWNERSHIP_HMAC_SECRET)
+    if not ok:
+        return False, reason
+    return True, "OK"
+
+
+def check_routing_config() -> tuple[bool, str]:
+    """Verify Grade/Part Drive folder and binary DOCX routing configuration."""
+    problems = config.validate_part_routing_config()
+    if problems:
+        return False, "; ".join(problems)
+    return True, "OK"
+
+
+def check_webhook_config() -> tuple[bool, str]:
+    """Verify webhook settings when webhook mode is enabled."""
+    if config.TELEGRAM_USE_WEBHOOK and not config.TELEGRAM_WEBHOOK_URL:
+        return False, "TELEGRAM_USE_WEBHOOK is true but TELEGRAM_WEBHOOK_URL is empty"
+    return True, "OK"
+
+
+def evaluate_readiness() -> tuple[bool, dict[str, tuple[bool, str]]]:
+    """Evaluate local readiness checks without unnecessary live external API calls."""
+    checks = {
+        "zoom": check_zoom_credentials(),
+        "telegram": check_telegram_credentials(),
+        "google": check_google_credentials(),
+        "routing": check_routing_config(),
+        "webhook": check_webhook_config(),
+        "undo_ownership": check_undo_ownership_secret(),
+        "state": check_state_files(),
+    }
+    return all(status for status, _ in checks.values()), checks
+
+
+def _format_check_results(checks: dict[str, tuple[bool, str]]) -> dict[str, dict[str, object]]:
+    return {name: {"status": ok, "message": msg} for name, (ok, msg) in checks.items()}
+
+
 def check_state_files() -> tuple[bool, str]:
-    """Check if state files are accessible."""
+    """Check if state files are accessible, writable, and no unrecovered restore journal remains."""
     try:
+        from backup_restore import _journal_path_for
+
+        storage_ok, storage_msg = config.verify_persistent_storage(config.STATE_FILE.parent)
+        if not storage_ok:
+            return False, storage_msg
+
+        journal_path = _journal_path_for(config.STATE_FILE)
+        if journal_path.exists():
+            return False, "Incomplete restore transaction journal present; recovery required"
         if config.STATE_FILE.exists():
-            # Try to read it to ensure it's valid JSON
-            json.loads(config.STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(config.STATE_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return False, "State file is not a JSON object"
         if config.UNDO_FILE.exists():
-            json.loads(config.UNDO_FILE.read_text(encoding="utf-8"))
+            undo_data = json.loads(config.UNDO_FILE.read_text(encoding="utf-8"))
+            if not isinstance(undo_data, list):
+                return False, "Undo file is not a JSON array"
         return True, "OK"
     except Exception as e:
         return False, f"State file error: {e}"
@@ -83,8 +158,9 @@ def check_google_api() -> tuple[bool, str]:
         from drive_api import get_drive_service
         drive = get_drive_service()
         # Simple list call with minimal fields
-        drive.files().list(pageSize=1, fields="files(id)",
-                           supportsAllDrives=True).execute()
+        getattr(drive, "files")().list(
+            pageSize=1, fields="files(id)", supportsAllDrives=True
+        ).execute()
         return True, "OK"
     except Exception as e:
         return False, str(e)
@@ -101,9 +177,30 @@ def check_telegram_api() -> tuple[bool, str]:
         return False, str(e)
 
 
+@app.route("/livez")
+def livez():
+    """Lightweight process liveness probe (no external API calls or mount checks)."""
+    return jsonify({
+        "status": "alive",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }), 200
+
+
+@app.route("/readyz")
+def readyz():
+    """Local readiness probe validating config, secrets, routing, and persistent storage."""
+    ready, checks = evaluate_readiness()
+    payload = {
+        "status": "ready" if ready else "not_ready",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "checks": _format_check_results(checks),
+    }
+    return jsonify(payload), (200 if ready else 503)
+
+
 @app.route("/health")
 def health_check():
-    """Health check endpoint for Railway monitoring."""
+    """Health check endpoint for deployment monitoring."""
     global _last_health_check_time, _cached_health_checks
 
     # Use cached results if less than 30 seconds old
@@ -111,11 +208,9 @@ def health_check():
     if now - _last_health_check_time < 30 and _cached_health_checks:
         checks = _cached_health_checks
     else:
+        _, local_checks = evaluate_readiness()
         checks = {
-            "zoom": check_zoom_credentials(),
-            "telegram": check_telegram_credentials(),
-            "google": check_google_credentials(),
-            "state": check_state_files(),
+            **local_checks,
             "zoom_api": check_zoom_api(),
             "google_api": check_google_api(),
             "telegram_api": check_telegram_api(),
@@ -128,15 +223,7 @@ def health_check():
     response = {
         "status": "ok" if all_ok else "degraded",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "checks": {
-            "zoom": {"status": checks["zoom"][0], "message": checks["zoom"][1]},
-            "telegram": {"status": checks["telegram"][0], "message": checks["telegram"][1]},
-            "google": {"status": checks["google"][0], "message": checks["google"][1]},
-            "state": {"status": checks["state"][0], "message": checks["state"][1]},
-            "zoom_api": {"status": checks["zoom_api"][0], "message": checks["zoom_api"][1]},
-            "google_api": {"status": checks["google_api"][0], "message": checks["google_api"][1]},
-            "telegram_api": {"status": checks["telegram_api"][0], "message": checks["telegram_api"][1]},
-        }
+        "checks": _format_check_results(checks),
     }
 
     status_code = 200 if all_ok else 503
@@ -149,7 +236,9 @@ def index():
     return jsonify({
         "service": "zoom-drive health check",
         "version": "1.0",
-        "health_endpoint": "/health"
+        "livez_endpoint": "/livez",
+        "readyz_endpoint": "/readyz",
+        "health_endpoint": "/health",
     })
 
 
@@ -163,7 +252,8 @@ def main():
     )
     
     log.info("Starting health check server on port %d", HEALTH_PORT)
-    app.run(host="0.0.0.0", port=HEALTH_PORT, threaded=True)
+    health_host = os.getenv("HEALTH_HOST", config.WEBHOOK_HOST)
+    app.run(host=health_host, port=HEALTH_PORT, threaded=True)
 
 
 if __name__ == "__main__":

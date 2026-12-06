@@ -19,6 +19,8 @@ def create_botkeep_deploy():
         "multi_upload.py",
         "undo_admin.py",
         "undo_store.py",
+        "undo_ownership.py",
+        "backup_restore.py",
         "state.py",
         "zoom_api.py",
         "drive_api.py",

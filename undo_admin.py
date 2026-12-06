@@ -9,16 +9,34 @@ from __future__ import annotations
 
 import json
 import logging
-import zipfile
-import io
+import os
+import uuid
 from datetime import datetime, timezone
 
 import config
+from backup_restore import (
+    RestoreOutcome,
+    RestoreResult,
+    create_backup_archive_bytes,
+    restore_backup_archive,
+)
 from drive_api import get_drive_service
-from googleapiclient.errors import HttpError
 from state import StateStore
-from undo_store import UndoStore
 from telegram_bot import TelegramBot
+from undo_ownership import (
+    DocxRevertOutcome,
+    DriveRemovalOutcome,
+    create_drive_action_receipt,
+    verify_and_remove_drive_video,
+    verify_and_revert_docx_in_drive,
+    verify_configured_docx_target,
+    verify_entry_docx_undo_authorization,
+    verify_entry_drive_action_receipt,
+    verify_entry_ownership_proof,
+    verify_reconciled_drive_action,
+)
+from undo_store import UndoStore
+from utils import get_state_io_lock
 
 log = logging.getLogger("zoom_to_drive")
 
@@ -35,15 +53,27 @@ def _handle_status(bot: "TelegramBot") -> None:
         bot.send_message("⚠️ Could not read processed.json.")
         return
 
-    uploaded = sum(1 for v in data.values() if v.get("status") == "uploaded")
-    skipped = sum(1 for v in data.values() if v.get("status") == "skipped")
+    uploaded = sum(1 for v in data.values() if isinstance(v, dict) and v.get("status") == "uploaded")
+    skipped = sum(1 for v in data.values() if isinstance(v, dict) and v.get("status") == "skipped")
+    revalidation = sum(
+        1 for v in data.values()
+        if isinstance(v, dict) and v.get("status") == "needs_revalidation"
+    )
+    manual_rec = sum(
+        1 for v in data.values()
+        if isinstance(v, dict) and v.get("status") == "manual_reconciliation"
+    )
     lines = [
         "📊 <b>Processed Recordings</b>",
         "",
         f"• Uploaded: <b>{uploaded}</b>",
         f"• Skipped:  <b>{skipped}</b>",
-        f"• Total:    <b>{len(data)}</b>",
     ]
+    if revalidation:
+        lines.append(f"• Needs revalidation: <b>{revalidation}</b>")
+    if manual_rec:
+        lines.append(f"• Manual reconciliation: <b>{manual_rec}</b>")
+    lines.append(f"• Total:    <b>{len(data)}</b>")
     bot.send_message("\n".join(lines))
 
 
@@ -64,26 +94,30 @@ def _handle_stats(bot: "TelegramBot") -> None:
         bot.send_message("📊 <b>Statistics:</b> No recordings processed yet.")
         return
 
-    # Calculate statistics
-    uploaded = sum(1 for v in data.values() if v.get("status") == "uploaded")
-    skipped = sum(1 for v in data.values() if v.get("status") == "skipped")
-    failed = sum(1 for v in data.values() if v.get("status") == "failed")
+    uploaded = sum(1 for v in data.values() if isinstance(v, dict) and v.get("status") == "uploaded")
+    skipped = sum(1 for v in data.values() if isinstance(v, dict) and v.get("status") == "skipped")
+    failed = sum(1 for v in data.values() if isinstance(v, dict) and v.get("status") == "failed")
+    revalidation = sum(
+        1 for v in data.values()
+        if isinstance(v, dict) and v.get("status") == "needs_revalidation"
+    )
+    manual_rec = sum(
+        1 for v in data.values()
+        if isinstance(v, dict) and v.get("status") == "manual_reconciliation"
+    )
 
-    # Folder statistics
     folder_counts: dict[str, int] = {}
     for v in data.values():
         folder = v.get("folder", "Unknown")
         folder_counts[folder] = folder_counts.get(folder, 0) + 1
 
-    # Recent uploads (last 5)
     recent_uploads = []
-    for key, v in sorted(data.items(), key=lambda x: x[1].get("at", ""), reverse=True)[:5]:
+    for _key, v in sorted(data.items(), key=lambda x: x[1].get("at", ""), reverse=True)[:5]:
         if v.get("status") == "uploaded":
             topic = v.get("topic", "Unknown")[:30]
             folder = v.get("folder", "Unknown")
             recent_uploads.append(f"• {topic} → {folder}")
 
-    # Build statistics message
     lines = [
         "📊 <b>Detailed Statistics</b>",
         "",
@@ -92,18 +126,21 @@ def _handle_stats(bot: "TelegramBot") -> None:
         f"• Uploaded: <b>{uploaded}</b>",
         f"• Skipped: <b>{skipped}</b>",
         f"• Failed: <b>{failed}</b>",
+    ]
+    if revalidation:
+        lines.append(f"• Needs Revalidation: <b>{revalidation}</b>")
+    if manual_rec:
+        lines.append(f"• Manual Reconciliation: <b>{manual_rec}</b>")
+    lines.extend([
         "",
         "<b>Uploads by Folder:</b>",
-    ]
+    ])
 
     for folder, count in sorted(folder_counts.items(), key=lambda x: x[1], reverse=True):
         lines.append(f"• {folder}: <b>{count}</b>")
 
     if recent_uploads:
-        lines.extend([
-            "",
-            "<b>Recent Uploads (Last 5):</b>",
-        ])
+        lines.extend(["", "<b>Recent Uploads (Last 5):</b>"])
         lines.extend(recent_uploads)
 
     bot.send_message("\n".join(lines))
@@ -119,7 +156,7 @@ def _handle_reset(bot: "TelegramBot") -> None:
         "Undo history will be kept.",
         reply_markup={"inline_keyboard": [[
             {"text": "✅ Yes, back up and reset", "callback_data": "resetyes:confirm"},
-            {"text": "✖ Cancel", "callback_data": "resetno:confirm"}
+            {"text": "✖ Cancel", "callback_data": "resetno:confirm"},
         ]]},
     )
 
@@ -131,95 +168,123 @@ def _handle_reset_yes(bot: "TelegramBot") -> None:
         bot.send_message("ℹ️ Nothing to reset — processed.json did not exist.")
         return
     try:
-        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-        backup_path = config.DATA_DIR / f"processed_pre_reset_{timestamp}.json"
-        backup_path.write_bytes(state_path.read_bytes())
-        temp_path = state_path.with_suffix(state_path.suffix + ".tmp")
-        temp_path.write_text("{}", encoding="utf-8")
-        import os
-        os.replace(temp_path, state_path)
+        with get_state_io_lock(state_path.parent):
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+            backup_path = config.DATA_DIR / f"processed_pre_reset_{timestamp}.json"
+            backup_path.write_bytes(state_path.read_bytes())
+            temp_path = state_path.with_name(f".{state_path.name}.reset_tmp.{uuid.uuid4().hex[:8]}")
+            try:
+                temp_path.write_text("{}", encoding="utf-8")
+                os.replace(temp_path, state_path)
+            finally:
+                if temp_path.exists():
+                    try:
+                        temp_path.unlink()
+                    except OSError:
+                        pass
         bot.send_message(f"✅ <b>Reset complete.</b> Backup saved as <code>{backup_path.name}</code>. Undo history was preserved.")
     except Exception as exc:
         bot.send_message(f"❌ <b>Reset aborted.</b> The state was not cleared because backup/reset failed: {exc}")
         log.error("State reset failed: %s", exc, exc_info=True)
 
+
 def _handle_backup(bot: "TelegramBot") -> None:
     """Backup state files (processed.json and undo_history.json) as a downloadable file."""
-    # Create a zip file in memory
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zipf:
-        if config.STATE_FILE.exists():
-            zipf.write(config.STATE_FILE, config.STATE_FILE.name)
-        if config.UNDO_FILE.exists():
-            zipf.write(config.UNDO_FILE, config.UNDO_FILE.name)
-
-    zip_buffer.seek(0)
-
-    # Send the zip file via Telegram
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     filename = f"zoom_drive_backup_{timestamp}.zip"
 
     try:
-        bot.send_document(zip_buffer.getvalue(), filename)
+        archive_bytes = create_backup_archive_bytes(config.STATE_FILE, config.UNDO_FILE)
+        bot.send_document(archive_bytes, filename)
         bot.send_message(f"✅ <b>Backup created:</b> {filename}\n\nContains processed.json and undo_history.json.")
     except Exception as exc:
         bot.send_message(f"❌ <b>Backup failed:</b> {exc}")
         log.error("Backup failed: %s", exc)
 
 
-def _handle_restore(bot: "TelegramBot", file_data: bytes, filename: str) -> None:
-    """Restore state files from a backup zip file."""
-    try:
-        zip_buffer = io.BytesIO(file_data)
-        with zipfile.ZipFile(zip_buffer, 'r') as zipf:
-            # List files in the zip
-            file_list = zipf.namelist()
-
-            # Restore processed.json
-            if "processed.json" in file_list:
-                with zipf.open("processed.json") as f:
-                    config.STATE_FILE.write_bytes(f.read())
-
-            # Restore undo_history.json
-            if "undo_history.json" in file_list:
-                with zipf.open("undo_history.json") as f:
-                    config.UNDO_FILE.write_bytes(f.read())
-
+def _handle_restore(bot: "TelegramBot", file_data: bytes, filename: str) -> RestoreResult:
+    """Validate and transactionally restore state files from a backup zip file."""
+    result = restore_backup_archive(
+        file_data,
+        config.STATE_FILE,
+        config.UNDO_FILE,
+        filename=filename,
+    )
+    if result.outcome == RestoreOutcome.SUCCESS:
         bot.send_message(
             f"✅ <b>Restore complete.</b>\n\n"
             f"Restored from: {filename}\n"
-            f"Files: {', '.join(file_list)}\n\n"
-            f"ℹ️ Send /status to verify the restored state."
+            f"Files: {', '.join(result.restored_files)}\n\n"
+            f"ℹ️ Restored entries are marked for revalidation until /run checks live Drive & DOCX state. "
+            f"Send /status to verify the restored state."
         )
-    except Exception as exc:
-        bot.send_message(f"❌ <b>Restore failed:</b> {exc}")
-        log.error("Restore failed: %s", exc)
+    elif result.outcome == RestoreOutcome.INVALID_ARCHIVE:
+        bot.send_message(f"❌ <b>Restore rejected (invalid archive):</b> {result.detail or result.message}")
+        log.warning("Restore rejected (invalid archive) for %s: %s", filename, result.detail)
+    elif result.outcome == RestoreOutcome.INVALID_STATE_STRUCTURE:
+        bot.send_message(
+            f"❌ <b>Restore rejected (invalid JSON or state structure):</b> {result.detail or result.message}"
+        )
+        log.warning("Restore rejected (invalid state structure) for %s: %s", filename, result.detail)
+    elif result.outcome == RestoreOutcome.UNSUPPORTED_BACKUP_VERSION:
+        bot.send_message(
+            f"❌ <b>Restore rejected (unsupported backup version):</b> {result.detail or result.message}"
+        )
+        log.warning("Restore rejected (unsupported version) for %s: %s", filename, result.detail)
+    elif result.outcome == RestoreOutcome.ROLLED_BACK:
+        bot.send_message(f"❌ <b>Restore failed (rolled back safely):</b> {result.message}")
+        log.error("Restore failed with rollback for %s: %s", filename, result.detail)
+    else:
+        bot.send_message(f"⚠️ <b>Restore aborted (recovery required):</b> {result.message}")
+        log.error("Restore aborted requiring recovery for %s: %s", filename, result.detail)
+    return result
 
 
 def _handle_restore_from_telegram(bot: "TelegramBot", file_id: str, filename: str) -> None:
     """Handle restore command triggered by uploading a document to Telegram."""
     file_data = bot.get_document_file(file_id)
-    if not file_data:
+    if file_data is None:
         bot.send_message("❌ <b>Failed to download the document.</b>")
         return
 
     _handle_restore(bot, file_data, filename)
 
 
+def _has_verified_docx_undo(e: dict) -> bool:
+    if e.get("docx_updated") is not True:
+        return False
+    auth = verify_entry_docx_undo_authorization(e)
+    if not auth.ok:
+        return False
+    return verify_configured_docx_target(e, auth.proof).ok
+
+
 def _describe(e: dict) -> str:
-    """Describe only actions supported by recorded ownership metadata."""
+    """Describe only actions backed by verifiable cryptographic proofs and receipts."""
     parts = []
     if e.get("docx_updated"):
-        parts.append(f"remove the link from <b>{e.get('docx_name')}</b>")
-    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
-    if owns_video and e.get("video_id"):
-        how = "permanently delete" if config.UNDO_DELETE_PERMANENTLY else "move to the Drive Bin"
-        parts.append(f"{how} <code>{e.get('video_name')}</code> (created by this bot operation)")
+        docx_label = e.get("docx_name") or e.get("docx_id") or "recording index"
+        if _has_verified_docx_undo(e):
+            parts.append(f"remove the link from <b>{docx_label}</b> (cryptographic proof present; Drive index will be verified)")
+        else:
+            parts.append(f"leave <b>{docx_label}</b> untouched (no verifiable cryptographic DOCX Undo proof)")
+    proof_check = verify_entry_ownership_proof(e)
+    if e.get("drive_action_status") is not None and not verify_entry_drive_action_receipt(e).ok:
+        parts.append("reject unverified imported Drive action status")
+    elif proof_check.ok and e.get("video_id"):
+        how = "permanently delete" if config.is_permanent_undo_delete_enabled() else "move to the Drive Bin"
+        parts.append(
+            f"{how} <code>{e.get('video_name')}</code> (cryptographic proof present; Drive metadata will be verified)"
+        )
     elif e.get("video_id"):
-        parts.append(f"leave <code>{e.get('video_name')}</code> untouched (this entry does not prove the bot created it)")
-    parts.append("offer this recording again on the next /run")
+        parts.append(
+            f"leave <code>{e.get('video_name')}</code> untouched (no verifiable cryptographic ownership proof)"
+        )
+    parts.append("offer this recording again on the next /run only if verified")
     return "\n".join(f"• {p}" for p in parts)
+
+
 def _handle_undo_list(bot: "TelegramBot") -> None:
     """List recent uploads available for undo."""
     undo = UndoStore(config.UNDO_FILE)
@@ -227,8 +292,10 @@ def _handle_undo_list(bot: "TelegramBot") -> None:
     if not recent:
         bot.send_message("↩️ Nothing to undo — no recent uploads on record.")
         return
-    keyboard = [[{"text": f"↩️ S{e['session']} {e['folder_name']} — {e['video_name']}",
-                  "callback_data": f"undo:{e['id']}"}] for e in recent]
+    keyboard = [[{
+        "text": f"↩️ S{e.get('session', '?')} {e.get('folder_name', 'Unknown')} — {e.get('video_name', 'Unknown')}",
+        "callback_data": f"undo:{e['id']}",
+    }] for e in recent]
     bot.send_message("↩️ <b>Which upload do you want to undo?</b>", reply_markup={"inline_keyboard": keyboard})
 
 
@@ -238,29 +305,26 @@ def _handle_undo_ask(bot: "TelegramBot", entry_id: str) -> None:
     if not e or e.get("undone"):
         bot.send_message("ℹ️ That upload was already undone (or is no longer on record).")
         return
+    has_video_proof = verify_entry_ownership_proof(e).ok
+    has_docx_proof = _has_verified_docx_undo(e)
+    if has_video_proof and config.is_permanent_undo_delete_enabled():
+        confirm_label = "⚠️ YES, PERMANENTLY DELETE VIDEO"
+    elif has_video_proof:
+        confirm_label = "✅ Yes, undo (verify & move video to Bin)"
+    elif has_docx_proof:
+        confirm_label = "✅ Yes, undo verified DOCX link (leave video untouched)"
+    else:
+        confirm_label = "ℹ️ Unverified entry (no Drive changes allowed)"
     bot.send_message(
-        f"⚠️ <b>Undo S{e['session']} ({e['folder_name']})?</b>\n\nThis will:\n{_describe(e)}",
+        f"⚠️ <b>Undo S{e.get('session', '?')} ({e.get('folder_name', 'Unknown')})?</b>\n\nThis will:\n{_describe(e)}",
         reply_markup={"inline_keyboard": [[
-            {"text": "⚠️ YES, PERMANENTLY DELETE VIDEO" if config.UNDO_DELETE_PERMANENTLY else "✅ Yes, undo (move owned video to Bin)",
-             "callback_data": f"undoyes:{entry_id}"},
-            {"text": "✖ Cancel", "callback_data": f"undono:{entry_id}"}]]},
+            {"text": confirm_label, "callback_data": f"undoyes:{entry_id}"},
+            {"text": "✖ Cancel", "callback_data": f"undono:{entry_id}"},
+        ]]},
     )
 
 
-def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
-    """Perform the undo operation after confirmation."""
-    store = UndoStore(config.UNDO_FILE)
-    e = store.get(entry_id)
-    if not e or e.get("undone"):
-        bot.send_message("ℹ️ That upload was already undone (or is no longer on record).")
-        return
-    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
-    if not owns_video and not e.get("docx_updated"):
-        bot.send_message(
-            "⚠️ This historical Undo entry does not prove the bot created the Drive video "
-            "or changed its recording index. Nothing was changed; the file and state were preserved."
-        )
-        return
+def _resolve_drive_folder_for_entry(e: dict) -> dict | None:
     folder_key = e.get("folder_key")
     if folder_key not in config.FOLDERS:
         grade = str(e.get("grade", "")).upper()
@@ -269,61 +333,240 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
             None,
         )
     if folder_key not in config.FOLDERS:
-        bot.send_message("⚠️ This Undo entry has no verified Grade account mapping. Nothing was changed.")
-        return
+        return None
     folder = dict(config.FOLDERS[folder_key])
     if e.get("destination_folder_id"):
         folder["id"] = e["destination_folder_id"]
+    return folder
+
+
+def _sign_and_store_completed_action(
+    store: UndoStore,
+    e: dict,
+    entry_id: str,
+    final_status: str,
+) -> bool:
+    try:
+        issued_at = datetime.now(timezone.utc).isoformat()
+        receipt = create_drive_action_receipt(entry=e, action_status=final_status, issued_at=issued_at)
+        if receipt is None:
+            raise RuntimeError(f"Could not sign {final_status!r} Drive action receipt.")
+        store.mark_drive_action_completed(
+            entry_id,
+            final_status,
+            receipt=receipt,
+            issued_at=issued_at,
+        )
+        return True
+    except Exception as exc:
+        log.error("Drive %s succeeded for %s, but saving receipt failed: %s", final_status, entry_id, exc)
+        return False
+
+
+def _execute_verified_video_undo(
+    *,
+    drive,
+    store: UndoStore,
+    e: dict,
+    entry_id: str,
+    proof_check,
+    reconcile_status: object,
+    lines: list[str],
+) -> tuple[bool, bool, str, bool]:
+    """Execute or reconcile verified video removal; returns (ok, confirmed, label, receipt_save_failed)."""
+    video_name = e.get("video_name", e["video_id"])
+    if reconcile_status in ("trashed", "permanently_deleted"):
+        rec_res = verify_reconciled_drive_action(drive, e)
+        if rec_res.ok:
+            lines.append(
+                f"🗑️ Reconciled prior confirmed Drive action (<code>{reconcile_status}</code>) "
+                f"for <code>{video_name}</code> after live Drive verification."
+            )
+            return True, True, str(reconcile_status), False
+        lines.append(f"🛡️ {rec_res.message}" + (f" ({rec_res.detail})" if rec_res.detail else ""))
+        return False, False, "", False
+
+    if not proof_check.ok:
+        lines.append(f"ℹ️ Left pre-existing video <code>{video_name}</code> untouched ({proof_check.reason}).")
+        return True, False, "", False
+
+    permanent = config.is_permanent_undo_delete_enabled()
+    pending_status = "pending_delete" if permanent else "pending_trash"
+    was_already_pending = reconcile_status == pending_status
+
+    def _persist_pending() -> None:
+        if was_already_pending:
+            return
+        issued_at = datetime.now(timezone.utc).isoformat()
+        pending_receipt = create_drive_action_receipt(entry=e, action_status=pending_status, issued_at=issued_at)
+        if pending_receipt is None:
+            raise RuntimeError("Could not sign pending Drive action receipt.")
+        store.mark_drive_action_pending(entry_id, pending_status, receipt=pending_receipt, issued_at=issued_at)
+
+    removal = verify_and_remove_drive_video(drive, e, permanent=permanent, before_mutation=_persist_pending)
+    if removal.outcome in (DriveRemovalOutcome.TRASHED, DriveRemovalOutcome.ALREADY_TRASHED):
+        msg = (
+            f"🗑️ Moved <code>{video_name}</code> to the Drive Bin (empty the Bin to free the space)."
+            if removal.outcome == DriveRemovalOutcome.TRASHED
+            else f"🗑️ Video <code>{video_name}</code> was already in the Drive Bin (reconciled safely)."
+        )
+        lines.append(msg)
+        failed = not _sign_and_store_completed_action(store, e, entry_id, "trashed")
+        return True, True, "trashed", failed
+
+    if removal.outcome == DriveRemovalOutcome.PERMANENTLY_DELETED:
+        lines.append(f"🗑️ Permanently deleted <code>{video_name}</code> from Drive.")
+        failed = not _sign_and_store_completed_action(store, e, entry_id, "permanently_deleted")
+        return True, True, "permanently_deleted", failed
+
+    if removal.outcome == DriveRemovalOutcome.FILE_NOT_FOUND:
+        if reconcile_status == "pending_delete":
+            lines.append(
+                f"🗑️ Reconciled: Drive file <code>{video_name}</code> was absent (404) "
+                "after a signed permanent-delete Undo request."
+            )
+            failed = not _sign_and_store_completed_action(store, e, entry_id, "permanently_deleted")
+            return True, True, "permanently_deleted", failed
+        lines.append(
+            f"⚠️ Drive file not found (404) for <code>{video_name}</code>; missing Drive metadata alone "
+            "cannot prove completion. Local state was preserved."
+        )
+        return False, False, "", False
+
+    if removal.outcome in (DriveRemovalOutcome.OWNERSHIP_VERIFICATION_FAILED, DriveRemovalOutcome.METADATA_UNAVAILABLE):
+        if not was_already_pending:
+            try:
+                store.clear_drive_action_pending(entry_id)
+            except Exception:
+                pass
+        prefix = "🛡️ Ownership verification failed" if removal.outcome == DriveRemovalOutcome.OWNERSHIP_VERIFICATION_FAILED else "⚠️ Drive metadata could not be retrieved"
+        lines.append(f"{prefix}: {removal.detail or removal.message}")
+        return False, False, "", False
+
+    lines.append(f"⚠️ {removal.message}")
+    return False, False, "", False
+
+
+def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
+    """Perform Undo only after cryptographic proofs, receipts, config bindings, and live Drive checks."""
+    store = UndoStore(config.UNDO_FILE)
+    e = store.get(entry_id)
+    if not e or e.get("undone"):
+        bot.send_message("ℹ️ That upload was already undone (or is no longer on record).")
+        return
+
+    proof_check = verify_entry_ownership_proof(e)
+    reconcile_status = e.get("drive_action_status")
+    receipt_check = verify_entry_drive_action_receipt(e) if reconcile_status is not None else None
+    docx_claimed = e.get("docx_updated") is True
+    docx_sig_check = verify_entry_docx_undo_authorization(e) if docx_claimed else None
+    docx_cfg_check = verify_configured_docx_target(e, docx_sig_check.proof) if (docx_sig_check and docx_sig_check.ok) else None
+    docx_authorized = bool(docx_claimed and docx_sig_check and docx_sig_check.ok and docx_cfg_check and docx_cfg_check.ok)
+
+    if reconcile_status is not None and (not receipt_check or not receipt_check.ok or not proof_check.ok):
+        reason = receipt_check.reason if receipt_check else proof_check.reason
+        bot.send_message(
+            f"🛡️ <b>Drive action verification failed:</b> {reason} "
+            "Imported or unauthenticated action statuses are not accepted; nothing was changed and local state was preserved."
+        )
+        return
+
+    if docx_claimed and not docx_authorized:
+        reason = (
+            docx_cfg_check.reason
+            if (docx_sig_check and docx_sig_check.ok and docx_cfg_check)
+            else (docx_sig_check.reason if docx_sig_check else "Missing DOCX Undo proof.")
+        )
+        bot.send_message(
+            f"🛡️ <b>DOCX Undo verification failed:</b> {reason} "
+            "Historical record preserved; Drive document and local state were not modified."
+        )
+        return
+
+    if not proof_check.ok and not docx_authorized:
+        if e.get("video_id"):
+            bot.send_message(
+                f"🛡️ <b>Ownership verification failed:</b> {proof_check.reason} "
+                "Nothing was changed; the Drive file and state were preserved."
+            )
+        else:
+            bot.send_message(
+                "⚠️ This historical Undo entry does not prove the bot created the Drive video "
+                "or changed its recording index. Nothing was changed; the file and state were preserved."
+            )
+        return
+
+    folder = _resolve_drive_folder_for_entry(e)
+    if folder is None:
+        bot.send_message("⚠️ This Undo entry has no verified Grade account mapping. Nothing was changed.")
+        return
+
     try:
         drive = get_drive_service(folder)
     except Exception as exc:
         bot.send_message(f"❌ <b>Google Drive auth failed for {folder['name']}:</b> {exc}")
         return
 
-    lines, ok = [f"↩️ <b>Undo S{e['session']} ({e['folder_name']})</b>"], True
+    lines = [f"↩️ <b>Undo S{e.get('session', '?')} ({e.get('folder_name', 'Unknown')})</b>"]
+    ok = True
+    drive_action_confirmed = False
+    drive_action_label = ""
+    local_drive_status_save_failed = False
 
-    if e.get("docx_updated") and e.get("docx_id"):
-        try:
-            from docx_updater import revert_docx_in_drive
-            res = revert_docx_in_drive(drive, e["docx_id"], e["link"], e.get("original_cell_xml", []))
-            lines.append("📝 Docx link removed." if res == "reverted"
-                         else "📝 Docx: the link was already gone — nothing to remove.")
-        except Exception as exc:
+    if docx_authorized:
+        docx_res = verify_and_revert_docx_in_drive(drive, e)
+        if docx_res.ok:
+            lines.append(f"📝 {docx_res.message}")
+        elif docx_res.outcome == DocxRevertOutcome.CELL_MODIFIED:
+            bot.send_message(
+                f"🛡️ <b>DOCX Undo aborted to protect later edits:</b> {docx_res.message} "
+                "The video and local state were preserved."
+            )
+            return
+        elif docx_res.outcome == DocxRevertOutcome.VERIFICATION_FAILED:
+            bot.send_message(f"🛡️ <b>DOCX Undo verification failed:</b> {docx_res.detail or docx_res.message}")
+            return
+        else:
             ok = False
-            log.error("Undo docx failed: %s", exc)
-            lines.append(f"⚠️ Docx revert failed: {exc}")
+            log.error("Undo docx failed: %s (%s)", docx_res.message, docx_res.detail)
+            lines.append(f"⚠️ {docx_res.message}")
 
-    owns_video = e.get("video_owned") is True or e.get("ownership") == "created_by_this_operation"
-    if owns_video and e.get("video_id"):
-        try:
-            if config.UNDO_DELETE_PERMANENTLY:
-                drive.files().delete(fileId=e["video_id"], supportsAllDrives=True).execute()
-                lines.append(f"🗑️ Deleted <code>{e['video_name']}</code> from Drive.")
-            else:
-                drive.files().update(fileId=e["video_id"], body={"trashed": True},
-                                     supportsAllDrives=True).execute()
-                lines.append(f"🗑️ Moved <code>{e['video_name']}</code> to the Drive Bin "
-                             "(empty the Bin to free the space).")
-        except HttpError as exc:
-            if exc.resp.status == 404:
-                lines.append("🗑️ Video was already gone from Drive.")
-            else:
-                ok = False
-                log.error("Undo video failed: %s", exc)
-                lines.append(f"⚠️ Could not remove the video: {exc}")
-        except Exception as exc:
+    if e.get("video_id"):
+        vid_ok, drive_action_confirmed, drive_action_label, local_drive_status_save_failed = _execute_verified_video_undo(
+            drive=drive,
+            store=store,
+            e=e,
+            entry_id=entry_id,
+            proof_check=proof_check,
+            reconcile_status=reconcile_status,
+            lines=lines,
+        )
+        if not vid_ok:
             ok = False
-            log.error("Undo video failed: %s", exc)
-            lines.append(f"⚠️ Could not remove the video: {exc}")
 
     if ok:
-        state = StateStore(config.STATE_FILE)
-        if e.get("state_destination"):
-            state.forget_destination(e["rec_key"], e["state_destination"])
-        else:
-            state.forget(e["rec_key"])
-        store.mark_undone(entry_id)
-        lines.append("🔁 The recording will be offered again on the next /run.")
+        try:
+            state = StateStore(config.STATE_FILE)
+            if e.get("state_destination") and e.get("rec_key"):
+                state.forget_destination(e["rec_key"], e["state_destination"])
+            elif e.get("rec_key"):
+                state.forget(e["rec_key"])
+            store.mark_undone(entry_id)
+            if local_drive_status_save_failed:
+                raise RuntimeError("Drive action status write failed earlier during this Undo operation.")
+            lines.append("🔁 The recording will be offered again on the next /run.")
+        except Exception as exc:
+            log.error("Local Undo-state persistence failed after Drive action: %s", exc, exc_info=True)
+            if drive_action_confirmed:
+                lines.append(
+                    f"⚠️ <b>Reconciliation required:</b> Drive already confirmed (<code>{drive_action_label}</code>), "
+                    f"but local Undo-state persistence failed ({exc}). "
+                    "Do not assume Drive was untouched — tap Undo again to reconcile local state safely."
+                )
+            else:
+                lines.append(
+                    f"⚠️ Local Undo-state persistence failed ({exc}); tap Undo again to retry."
+                )
     else:
         lines.append("Some steps failed, so this stays in /undo — tap it again to retry.")
     bot.send_message("\n".join(lines))

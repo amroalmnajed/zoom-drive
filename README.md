@@ -266,7 +266,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    - **Runtime**: `Docker` (recommended, includes FFmpeg) or `Python 3`.
    - **Build Command** (if Python runtime): `pip install -r requirements.txt`
    - **Start Command** (if Python runtime): `python -u bot_runtime.py --bot`
-   - **Health Check Path** (if Web Service): `/health`
+   - **Health Check Path** (if Web Service): `/readyz` (container `HEALTHCHECK`: `/livez`; diagnostic endpoint: `/health`)
 3. **Configure Environment Variables**:
    Under the **Environment** tab, add your credentials:
    - `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`, `ZOOM_USER_ID`
@@ -284,7 +284,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    *(Note: Disks require Render Starter plan or higher).*
 
 #### Render Free Tier Considerations
-- **Sleep prevention**: Render free Web Services spin down after 15 minutes of HTTP inactivity. If running the bot in polling mode on the free tier, set up a free uptime monitor (e.g., [UptimeRobot](https://uptimerobot.com) or [cron-job.org](https://cron-job.org)) to ping `https://<your-render-app>.onrender.com/health` every 10 minutes.
+- **Sleep prevention**: Render free Web Services spin down after 15 minutes of HTTP inactivity (Note: Render persistent disks require Starter plan or higher). If running without sleep prevention in polling mode, ping `https://<your-render-app>.onrender.com/livez` (or `/readyz`). See [OPERATOR_GUIDE.md](OPERATOR_GUIDE.md) for full deployment, backup/restore, HMAC key rotation, and persistent-disk verification procedures.
 - **Webhook mode**: Alternatively, enable Telegram Webhook mode (`TELEGRAM_USE_WEBHOOK=true` and `TELEGRAM_WEBHOOK_URL=https://<your-render-app>.onrender.com/webhook/<bot_token>`). Telegram will send updates directly as HTTP requests to Render, automatically waking up the container!
 
 ## Data Flow

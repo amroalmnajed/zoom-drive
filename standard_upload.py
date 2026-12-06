@@ -273,6 +273,12 @@ def run_pipeline(bot: "TelegramBot", days: int, dry_run: bool = False,
                 log.info("Pipeline stopped due to shutdown signal.")
                 break
 
+            if state.requires_manual_reconciliation(rec.key):
+                from utils import notify_manual_reconciliation
+                notify_manual_reconciliation(bot, rec, state)
+                failed += 1
+                continue
+
             # Extract video metadata if enabled
             if config.ENABLE_VIDEO_METADATA and rec.download_url:
                 resolution, bitrate = extract_video_metadata(rec.download_url)

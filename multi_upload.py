@@ -23,7 +23,7 @@ from routing import next_session_for_grade, retry_session_for_grade, resolve_des
 from upload_lifecycle import complete_destination
 from telegram_bot import TelegramBot
 from error_handler import format_error_notification, log_error_with_traceback
-from utils import build_drive_filename, human_duration, human_size
+from utils import build_drive_filename, human_duration, human_size, notify_manual_reconciliation
 
 log = logging.getLogger("zoom_to_drive")
 
@@ -166,6 +166,9 @@ def _handle_multi_toggle(bot: "TelegramBot", folder_key: str) -> None:
     if state.get("phase") != "folder":
         bot.send_message("❌ Please select a recording first.")
         return
+    if folder_key not in config.FOLDERS:
+        bot.send_message("❌ Invalid folder selection.")
+        return
     selected_folders = state["selected_folders"]
     if folder_key in selected_folders:
         selected_folders.remove(folder_key)
@@ -208,6 +211,9 @@ def _update_docx_after_upload(bot, drive, folder, rec, link, session_num) -> dic
 
 def _multi_upload_one_folder(bot, rec, folder_key, dry_run, state_store, undo, zoom) -> bool:
     """Upload a recording to one configured Grade/Part destination."""
+    if state_store.requires_manual_reconciliation(rec.key):
+        notify_manual_reconciliation(bot, rec, state_store)
+        return False
     grade_folder = config.FOLDERS[folder_key]
     drive = None
     if not dry_run:
@@ -262,6 +268,10 @@ def _handle_multi_upload(bot: "TelegramBot") -> None:
     bot.edit_message(state["msg_id"], f"✅ <b>Selected {len(selected_folders)} folder(s)</b>")
     state_store = StateStore(config.STATE_FILE)
     undo = UndoStore(config.UNDO_FILE)
+    if state_store.requires_manual_reconciliation(rec.key):
+        notify_manual_reconciliation(bot, rec, state_store)
+        bot._multi_state = None
+        return
     zoom = ZoomClient()
     if not state["dry_run"]:
         state_store.set_expected_grades(

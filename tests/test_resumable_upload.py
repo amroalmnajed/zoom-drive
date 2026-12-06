@@ -13,6 +13,7 @@ import requests
 import config
 import drive_api
 from models import Recording
+from undo_ownership import build_drive_app_properties
 from utils import build_drive_filename
 
 
@@ -137,10 +138,13 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.original_chunk = config.UPLOAD_CHUNK_SIZE
         self.original_retries = config.MAX_RETRIES
+        self.original_secret = config.UNDO_OWNERSHIP_HMAC_SECRET
         config.UPLOAD_CHUNK_SIZE = 4
         config.MAX_RETRIES = 2
+        config.UNDO_OWNERSHIP_HMAC_SECRET = "73d91b5e28f40a6c3e91b7d420a85f16c3e79b2410d85a6f3c917e2d480a5b62"
         self.addCleanup(setattr, config, "UPLOAD_CHUNK_SIZE", self.original_chunk)
         self.addCleanup(setattr, config, "MAX_RETRIES", self.original_retries)
+        self.addCleanup(setattr, config, "UNDO_OWNERSHIP_HMAC_SECRET", self.original_secret)
         self.rec = Recording(
             meeting_id="meeting-1",
             meeting_uuid="uuid-1",
@@ -163,17 +167,25 @@ class TestResumableUploadIntegrity(unittest.TestCase):
             len(SOURCE),
         )
 
+    def _capture_init(self, _creds, _folder_id, _name, _size, _desc, _token_path, app_properties=None):
+        self._captured_app_properties = dict(app_properties or {})
+        self.drive.metadata["appProperties"] = dict(app_properties or {})
+        return "https://upload.invalid/session"
+
     def _run(self, plan):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), plan)
+        self._captured_app_properties = {}
+
         with patch.object(drive_api, "find_file", return_value=None), \
              patch.object(drive_api, "_load_google_credentials", return_value=FakeCreds()), \
-             patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), \
+             patch.object(drive_api, "_initiate_resumable_upload", side_effect=self._capture_init), \
              patch.object(drive_api, "backoff_sleep", return_value=None), \
              patch.object(drive_api.requests, "put", side_effect=server.put):
             result = drive_api.upload_recording(
                 self.drive, zoom, self.rec, self.folder, 1
             )
+        self.assertTrue(self._captured_app_properties)
         return result, zoom, server
 
     def _assert_integrity(self, plan):
@@ -181,6 +193,8 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(server.remote, SOURCE)
         self.assertEqual(result["id"], "VID")
         self.assertTrue(result["created"])
+        self.assertTrue(result["ownership_verified"])
+        self.assertIsNotNone(result["ownership_proof"])
         self.assertEqual(result["webViewLink"], "https://drive.google.com/file/d/VID/view")
         self.assertTrue(zoom.starts)
         return zoom, server
@@ -201,6 +215,8 @@ class TestResumableUploadIntegrity(unittest.TestCase):
             )
         self.assertTrue(result["existing"])
         self.assertFalse(result["created"])
+        self.assertFalse(result["ownership_verified"])
+        self.assertIsNone(result["ownership_proof"])
         self.assertEqual(result["id"], "VID")
 
     def test_existing_file_in_wrong_folder_is_rejected(self):
@@ -237,11 +253,13 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         zoom = FakeZoom(SOURCE)
         server = SimulatedResumableSession(len(SOURCE), [(401, False), (308, True), (200, True)])
         creds = FakeCreds()
-        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
+        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", side_effect=self._capture_init), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
             result = drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
         self.assertEqual(server.remote, SOURCE)
         self.assertEqual(creds.refresh_count, 1)
         self.assertTrue(result["created"])
+        self.assertTrue(result["ownership_verified"])
+        self.assertIsNotNone(result["ownership_proof"])
         self.assertIn("bytes */8", server.query_ranges)
         self.assertIn("Bearer refreshed-token", server.query_auth)
     def test_status_query_401_refreshes_before_retrying_offset_check(self):
@@ -249,11 +267,13 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         server = SimulatedResumableSession(len(SOURCE), [(503, False), (308, True), (200, True)])
         server.query_401_once = True
         creds = FakeCreds()
-        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", return_value="https://upload.invalid/session"), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
+        with patch.object(drive_api, "find_file", return_value=None), patch.object(drive_api, "_load_google_credentials", return_value=creds), patch.object(drive_api, "_initiate_resumable_upload", side_effect=self._capture_init), patch.object(drive_api, "backoff_sleep", return_value=None), patch.object(drive_api.requests, "put", side_effect=server.put):
             result = drive_api.upload_recording(self.drive, zoom, self.rec, self.folder, 1)
         self.assertEqual(server.remote, SOURCE)
         self.assertEqual(creds.refresh_count, 1)
         self.assertTrue(result["created"])
+        self.assertTrue(result["ownership_verified"])
+        self.assertIsNotNone(result["ownership_proof"])
         self.assertIn("Bearer refreshed-token", server.query_auth)
     def test_final_308_reconciles_offset_with_size_and_token(self):
         """A terminal 308 is queried with auth and must not be treated as complete."""
@@ -289,12 +309,26 @@ class TestResumableUploadIntegrity(unittest.TestCase):
         self.assertEqual(bytes(server.remote), b"")
 
     def test_completed_session_metadata_recovery_requires_valid_file_id(self):
+        self.drive.metadata["appProperties"] = build_drive_app_properties("op-1", "folder")
         result = drive_api._recover_completed_upload(
             self.drive, "folder", build_drive_filename(self.rec, "G10", 1),
             response_data={"id": "VID"}, expected_size=len(SOURCE),
+            expected_operation_id="op-1",
         )
         self.assertEqual(result["id"], "VID")
         self.assertTrue(result["created"])
+        self.assertTrue(result["ownership_verified"])
+
+        # Recovery without matching appProperties must never grant newly-created ownership.
+        self.drive.metadata["appProperties"] = {}
+        unowned = drive_api._recover_completed_upload(
+            self.drive, "folder", build_drive_filename(self.rec, "G10", 1),
+            response_data={"id": "VID"}, expected_size=len(SOURCE),
+            expected_operation_id="op-1",
+        )
+        self.assertFalse(unowned["created"])
+        self.assertTrue(unowned["existing"])
+        self.assertFalse(unowned["ownership_verified"])
 
         class MissingDrive:
             def files(self):
@@ -306,6 +340,38 @@ class TestResumableUploadIntegrity(unittest.TestCase):
                 drive_api._recover_completed_upload(
                     MissingDrive(), "folder", "missing.mp4", expected_size=len(SOURCE)
                 )
+
+    def test_initiate_resumable_upload_writes_app_properties_to_drive(self):
+        posted = {}
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            posted["url"] = url
+            posted["json"] = json
+            return FakeResponse(200, headers={"Location": "https://upload.invalid/resumable-1"})
+
+        app_props = build_drive_app_properties("op-init-1", "folder-xyz")
+        with patch.object(drive_api.requests, "post", side_effect=fake_post):
+            uri = drive_api._initiate_resumable_upload(
+                FakeCreds(),
+                "folder-xyz",
+                "GMT20261205_G10_S1.mp4",
+                len(SOURCE),
+                "desc",
+                Path(self.tmp.name) / "token.json",
+                app_properties=app_props,
+            )
+        self.assertEqual(uri, "https://upload.invalid/resumable-1")
+        self.assertEqual(posted["json"]["appProperties"], app_props)
+        self.assertIn("appProperties", posted["url"])
+
+    def test_malformed_308_range_header_raises_clear_error(self):
+        with patch.object(
+            drive_api.requests,
+            "put",
+            return_value=FakeResponse(308, headers={"Range": "malformed"}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "malformed Range header"):
+                drive_api._query_resume_offset("https://upload.invalid/session", 100, "tok")
 
 
 if __name__ == "__main__":

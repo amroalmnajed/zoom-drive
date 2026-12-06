@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import time
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 import requests
@@ -19,6 +21,15 @@ from googleapiclient.http import MediaUpload
 
 import config
 from models import ZoomError, Recording
+from undo_ownership import (
+    DESTINATION_FOLDER_KEY,
+    DRIVE_FILE_METADATA_FIELDS,
+    OPERATION_ID_KEY,
+    OWNERSHIP_MARKER_KEY,
+    OWNERSHIP_MARKER_VALUE,
+    build_drive_app_properties,
+    create_ownership_proof,
+)
 from utils import backoff_sleep, build_drive_filename, human_size
 from zoom_api import ZoomClient
 
@@ -159,7 +170,7 @@ def find_file(drive, folder_id: str, name: str) -> Optional[dict]:
     safe = name.replace("\\", "\\\\").replace("'", "\\'")
     query = f"name = '{safe}' and '{folder_id}' in parents and trashed = false"
     result = drive.files().list(
-        q=query, fields="files(id,name,webViewLink,size,parents)", pageSize=2,
+        q=query, fields=f"files({DRIVE_FILE_METADATA_FIELDS})", pageSize=2,
         supportsAllDrives=True, includeItemsFromAllDrives=True,
     ).execute(num_retries=3)
     files = result.get("files", [])
@@ -259,7 +270,15 @@ def _is_retryable_http_error(exc: HttpError) -> bool:
         return b"rateLimitExceeded" in content or b"userRateLimitExceeded" in content
     return False
 
-def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, description: str, token_path: Path) -> str:
+def _initiate_resumable_upload(
+    creds,
+    folder_id: str,
+    name: str,
+    size: int,
+    description: str,
+    token_path: Path,
+    app_properties: Optional[dict[str, str]] = None,
+) -> str:
     """
     Start a Google Drive resumable upload session and return the upload URI.
     Uses the requests library directly for reliable HTTP 308 handling.
@@ -281,16 +300,19 @@ def _initiate_resumable_upload(creds, folder_id: str, name: str, size: int, desc
         "X-Upload-Content-Type": "video/mp4",
         "X-Upload-Content-Length": str(size),
     }
-    metadata = {
+    metadata: dict = {
         "name": name,
         "parents": [folder_id],
         "description": description,
         "copyRequiresWriterPermission": True,
     }
-    
+    if app_properties:
+        metadata["appProperties"] = dict(app_properties)
+
     def do_post():
         return requests.post(
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,webViewLink",
+            "https://www.googleapis.com/upload/drive/v3/files"
+            f"?uploadType=resumable&supportsAllDrives=true&fields={DRIVE_FILE_METADATA_FIELDS}",
             headers=headers,
             json=metadata,
             timeout=30,
@@ -324,28 +346,37 @@ def _query_resume_offset(upload_uri: str, total_size: int, access_token: str) ->
     if resp.status_code == 308:
         range_hdr = resp.headers.get("Range", "")
         if range_hdr:
-            return int(range_hdr.split("-")[1]) + 1
+            match = re.search(r"-\s*(\d+)$", range_hdr.strip())
+            if not match:
+                raise RuntimeError(f"Drive returned malformed Range header: {range_hdr!r}")
+            return int(match.group(1)) + 1
         return 0
     if resp.status_code in (200, 201):
         return -1  # already complete
     raise RuntimeError(f"Unexpected status querying resume offset: {resp.status_code}")
 
 
-def _recover_completed_upload(drive, folder_id: str, name: str, response_data: Optional[dict] = None,
-                              expected_size: Optional[int] = None) -> dict:
-    """Retrieve and validate completed file metadata; never infer success from a missing response."""
+def _recover_completed_upload(
+    drive,
+    folder_id: str,
+    name: str,
+    response_data: Optional[dict] = None,
+    expected_size: Optional[int] = None,
+    expected_operation_id: Optional[str] = None,
+) -> dict:
+    """Retrieve and validate completed file metadata; confirm ownership appProperties before marking created."""
     metadata = None
     file_id = response_data.get("id") if isinstance(response_data, dict) else None
     if file_id:
         metadata = drive.files().get(
-            fileId=file_id, fields="id,name,size,webViewLink,trashed,parents",
+            fileId=file_id, fields=DRIVE_FILE_METADATA_FIELDS,
             supportsAllDrives=True,
         ).execute(num_retries=3)
     else:
         found = find_file(drive, folder_id, name)
         if found and found.get("id"):
             metadata = drive.files().get(
-                fileId=found["id"], fields="id,name,size,webViewLink,trashed,parents",
+                fileId=found["id"], fields=DRIVE_FILE_METADATA_FIELDS,
                 supportsAllDrives=True,
             ).execute(num_retries=3)
     if not metadata or not metadata.get("id"):
@@ -363,7 +394,31 @@ def _recover_completed_upload(drive, folder_id: str, name: str, response_data: O
         raise RuntimeError(
             f"Completed file size mismatch for {metadata['id']}: expected {expected_size}, got {metadata['size']}."
         )
-    return {**metadata, "existing": False, "created": True}
+
+    ownership_confirmed = False
+    if expected_operation_id:
+        app_props = metadata.get("appProperties")
+        if isinstance(app_props, dict):
+            ownership_confirmed = (
+                app_props.get(OWNERSHIP_MARKER_KEY) == OWNERSHIP_MARKER_VALUE
+                and app_props.get(OPERATION_ID_KEY) == expected_operation_id
+                and app_props.get(DESTINATION_FOLDER_KEY) == folder_id
+            )
+    if not ownership_confirmed:
+        log.warning(
+            "Drive file %s (%s) completed without matching appProperties ownership metadata; "
+            "refusing to grant newly-created ownership authority.",
+            metadata.get("id"),
+            name,
+        )
+
+    return {
+        **metadata,
+        "existing": not ownership_confirmed,
+        "created": ownership_confirmed,
+        "ownership_verified": ownership_confirmed,
+        "operation_id": expected_operation_id if ownership_confirmed else None,
+    }
 
 def upload_recording(
     drive,
@@ -390,7 +445,7 @@ def upload_recording(
     if existing:
         metadata = drive.files().get(
             fileId=existing["id"],
-            fields="id,name,size,webViewLink,trashed,parents",
+            fields=DRIVE_FILE_METADATA_FIELDS,
             supportsAllDrives=True,
         ).execute(num_retries=3)
         if not metadata.get("id") or metadata.get("trashed"):
@@ -404,19 +459,29 @@ def upload_recording(
                 f"Existing file {name!r} has a different size from the Zoom recording; refusing to reuse it."
             )
         print(f"  = Already in Drive folder as {name!r}; not uploading again.")
-        return {**metadata, "existing": True, "created": False}
+        return {
+            **metadata,
+            "existing": True,
+            "created": False,
+            "ownership_verified": False,
+            "ownership_proof": None,
+        }
     size = rec.file_size or zoom.get_content_length(rec.download_url)
     if size <= 0:
         raise ZoomError("Recording reports 0 bytes.")
 
     description = f"Zoom meeting {rec.meeting_id} | host {rec.host_email}"
+    operation_id = uuid.uuid4().hex
+    app_properties = build_drive_app_properties(operation_id, folder_id)
 
     # We need the raw OAuth credentials object to generate bearer tokens.
     creds = _load_google_credentials(folder)
     token_path = folder["token_file"] if folder and "token_file" in folder else config.GOOGLE_OAUTH_TOKEN_FILE
 
     # ── Initiate resumable upload session ──────────────────────────────────
-    upload_uri = _initiate_resumable_upload(creds, folder_id, name, size, description, token_path)
+    upload_uri = _initiate_resumable_upload(
+        creds, folder_id, name, size, description, token_path, app_properties=app_properties
+    )
     log.debug("Resumable upload URI obtained for %s", name)
 
     chunk_size = config.UPLOAD_CHUNK_SIZE
@@ -503,7 +568,13 @@ def upload_recording(
                     token_path.write_text(creds.to_json(), encoding="utf-8")
                 confirmed = _query_resume_offset(upload_uri, size, creds.token)
                 if confirmed == -1:
-                    return _recover_completed_upload(drive, folder_id, name, expected_size=size)
+                    return _recover_completed_upload(
+                        drive,
+                        folder_id,
+                        name,
+                        expected_size=size,
+                        expected_operation_id=operation_id,
+                    )
                 if confirmed < 0 or confirmed > size:
                     raise RuntimeError(f"Drive returned invalid resumable offset {confirmed}.")
                 offset = confirmed
@@ -528,6 +599,21 @@ def upload_recording(
                         f"Could not reconcile Drive upload state after {config.MAX_RETRIES} retries; stopping safely."
                     ) from exc
                 backoff_sleep(failures)
+
+    def _attach_ownership_proof(result_data: dict) -> dict:
+        if result_data.get("created") is True and result_data.get("ownership_verified") is True:
+            created_at = result_data.get("createdTime")
+            if not isinstance(created_at, str) or not created_at.strip():
+                created_at = datetime.now(timezone.utc).isoformat()
+            result_data["ownership_proof"] = create_ownership_proof(
+                file_id=str(result_data["id"]),
+                operation_id=operation_id,
+                destination_folder_id=folder_id,
+                created_at=created_at,
+            )
+        else:
+            result_data["ownership_proof"] = None
+        return result_data
 
     try:
         _zoom_stream_at(0)
@@ -596,7 +682,7 @@ def upload_recording(
                 completed = _reconcile_after_ambiguous_response()
                 if completed:
                     _send_progress(size, final=True)
-                    return completed
+                    return _attach_ownership_proof(completed)
                 continue
             status_code = put_resp.status_code
 
@@ -607,19 +693,30 @@ def upload_recording(
                 except (ValueError, json.JSONDecodeError) as exc:
                     raise RuntimeError("Drive reported completion with invalid response metadata.") from exc
                 data = _recover_completed_upload(
-                    drive, folder_id, name, response_data=response_data, expected_size=size
+                    drive,
+                    folder_id,
+                    name,
+                    response_data=response_data,
+                    expected_size=size,
+                    expected_operation_id=operation_id,
                 )
                 print(f"\r  Uploading: 100.0%  ({human_size(size)} / {human_size(size)})", flush=True)
                 elapsed = max(time.time() - started, 0.001)
                 print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
                 _send_progress(size, final=True)
-                return data
+                return _attach_ownership_proof(data)
 
             elif status_code == 308:
                 # Resume Incomplete — the server's Range header is authoritative.
                 failures = 0
                 range_hdr = put_resp.headers.get("Range", "")
-                new_offset = int(range_hdr.split("-")[1]) + 1 if range_hdr else 0
+                if range_hdr:
+                    match = re.search(r"-\s*(\d+)$", range_hdr.strip())
+                    if not match:
+                        raise RuntimeError(f"Drive returned malformed Range header: {range_hdr!r}")
+                    new_offset = int(match.group(1)) + 1
+                else:
+                    new_offset = 0
                 if new_offset < 0 or new_offset > size:
                     raise RuntimeError(f"Drive returned invalid acknowledged offset {new_offset}.")
                 previous_offset = offset
@@ -641,7 +738,7 @@ def upload_recording(
                 completed = _reconcile_after_ambiguous_response()
                 if completed:
                     _send_progress(size, final=True)
-                    return completed
+                    return _attach_ownership_proof(completed)
 
             elif status_code in (408, 429, 500, 502, 503, 504):
                 failures += 1
@@ -661,7 +758,7 @@ def upload_recording(
                 completed = _reconcile_after_ambiguous_response()
                 if completed:
                     _send_progress(size, final=True)
-                    return completed
+                    return _attach_ownership_proof(completed)
             else:
                 raise RuntimeError(
                     f"Drive upload failed with unexpected HTTP {status_code}: {put_resp.text[:300]}"
@@ -687,5 +784,5 @@ def upload_recording(
     elapsed = max(time.time() - started, 0.001)
     print(f"\n  + Uploaded {human_size(size)} in {elapsed:.0f}s ({human_size(int(size / elapsed))}/s)")
     _send_progress(size, final=True)
-    return result
+    return _attach_ownership_proof(result)
 

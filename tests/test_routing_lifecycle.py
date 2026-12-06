@@ -18,6 +18,7 @@ from routing import (
     retry_session_for_grade,
 )
 from state import StateStore
+from undo_ownership import build_drive_app_properties, create_ownership_proof
 from undo_store import UndoStore
 import upload_lifecycle
 import undo_admin
@@ -277,6 +278,9 @@ class TestUploadLifecycle(unittest.TestCase):
             "name": "IGCSE — Part 1", "code": "G10", "id": "g10-p1",
             "index_file_id": "g10-i1", "token_file": self.grade_folder["token_file"],
         }
+        self.original_secret = config.UNDO_OWNERSHIP_HMAC_SECRET
+        config.UNDO_OWNERSHIP_HMAC_SECRET = "2a9c4e7180f36d5b19c7e4a208f53d6b47a1c9e2058f63d1b7e4a9280c5f31d6"
+        self.addCleanup(setattr, config, "UNDO_OWNERSHIP_HMAC_SECRET", self.original_secret)
         self.destination = {
             "grade": "G10", "part_number": 1, "session_number": 1,
             "within_part_session": 1, "folder_id": "g10-p1",
@@ -302,9 +306,27 @@ class TestUploadLifecycle(unittest.TestCase):
         self.assertFalse(self.state.get_destination("REC1", "G10:P1")["video_owned"])
 
     def test_index_failure_retry_does_not_upload_second_video(self):
-        drive = FakeDrive()
+        op_id = "op-retry-1"
+        proof = create_ownership_proof(
+            file_id="NEW",
+            operation_id=op_id,
+            destination_folder_id="g10-p1",
+            created_at="2026-12-05T10:00:00+00:00",
+        )
+        drive = FakeDrive(metadata={
+            "NEW": {
+                "id": "NEW",
+                "name": "GMT20261205_G10_S1.mp4",
+                "size": 100,
+                "webViewLink": "https://drive.google.com/file/d/NEW/view",
+                "trashed": False,
+                "parents": ["g10-p1"],
+                "appProperties": build_drive_app_properties(op_id, "g10-p1"),
+            }
+        })
         with patch.object(upload_lifecycle, "upload_recording", return_value={
             "id": "NEW", "created": True, "existing": False,
+            "ownership_verified": True, "ownership_proof": proof,
             "webViewLink": "https://drive.google.com/file/d/NEW/view",
         }) as upload, patch.object(upload_lifecycle, "update_docx_in_drive", return_value={
             "status": "failed", "detail": "mock index failure",
@@ -323,10 +345,16 @@ class TestUploadLifecycle(unittest.TestCase):
                 "file_id": index_file_id,
                 "file_name": "G10_Part1.docx",
                 "original_cell_xml": ["original-cell-xml"],
+                "row_label": "table 1, row 2",
+                "session_number": 1,
             })
             return {
-                "status": "updated", "file_id": index_file_id,
+                "status": "updated",
+                "file_id": index_file_id,
                 "file_name": "G10_Part1.docx",
+                "row_label": "table 1, row 2",
+                "session_number": 1,
+                "post_cell_xml": ["<w:p><w:r><w:t>Link</w:t></w:r></w:p>"],
             }
 
         with patch.object(upload_lifecycle, "upload_recording", return_value=None) as upload_again, \
@@ -344,6 +372,8 @@ class TestUploadLifecycle(unittest.TestCase):
         self.assertTrue(entry["video_owned"])
         self.assertTrue(entry["docx_updated"])
         self.assertEqual(entry["original_cell_xml"], ["original-cell-xml"])
+        self.assertIsInstance(entry.get("docx_undo_proof"), dict)
+        self.assertIsInstance(entry.get("docx_completion_receipt"), dict)
 
 
 class TestUndoSafety(unittest.TestCase):
@@ -357,6 +387,10 @@ class TestUndoSafety(unittest.TestCase):
         self.addCleanup(setattr, config, "STATE_FILE", old_state)
         self.addCleanup(setattr, config, "UNDO_FILE", old_undo)
         self.addCleanup(setattr, config, "DATA_DIR", old_data)
+
+        self.original_secret = config.UNDO_OWNERSHIP_HMAC_SECRET
+        config.UNDO_OWNERSHIP_HMAC_SECRET = "84d20f6b19a7c3e528f04d6a17b9c5e342a80f6d19c7b3e580f42d6a91c7b5e2"
+        self.addCleanup(setattr, config, "UNDO_OWNERSHIP_HMAC_SECRET", self.original_secret)
 
     def _entry(self, **extra):
         return {
@@ -382,11 +416,31 @@ class TestUndoSafety(unittest.TestCase):
         self.assertEqual(drive.delete_calls, [])
 
     def test_default_undo_moves_only_owned_video_to_bin(self):
+        op_id = "op-trash-1"
+        proof = create_ownership_proof(
+            file_id="VID",
+            operation_id=op_id,
+            destination_folder_id="g10-p1",
+            created_at="2026-12-05T10:00:00+00:00",
+        )
         store = UndoStore(config.UNDO_FILE)
         entry_id = store.add(self._entry(
-            video_owned=True, ownership="created_by_this_operation"
+            destination_folder_id="g10-p1",
+            operation_id=op_id,
+            ownership_proof=proof,
+            video_owned=True,
+            ownership="created_by_this_operation",
         ))
-        drive, bot = FakeDrive(), FakeBot()
+        drive = FakeDrive(metadata={
+            "VID": {
+                "id": "VID",
+                "name": "preexisting.mp4",
+                "trashed": False,
+                "parents": ["g10-p1"],
+                "appProperties": build_drive_app_properties(op_id, "g10-p1"),
+            }
+        })
+        bot = FakeBot()
         with patch.object(config, "UNDO_DELETE_PERMANENTLY", False), \
              patch.object(undo_admin, "get_drive_service", return_value=drive):
             undo_admin._handle_undo_yes(bot, entry_id)
@@ -395,11 +449,31 @@ class TestUndoSafety(unittest.TestCase):
         self.assertEqual(drive.delete_calls, [])
 
     def test_explicit_permanent_mode_uses_delete_api(self):
+        op_id = "op-delete-1"
+        proof = create_ownership_proof(
+            file_id="VID",
+            operation_id=op_id,
+            destination_folder_id="g10-p1",
+            created_at="2026-12-05T10:00:00+00:00",
+        )
         store = UndoStore(config.UNDO_FILE)
         entry_id = store.add(self._entry(
-            video_owned=True, ownership="created_by_this_operation"
+            destination_folder_id="g10-p1",
+            operation_id=op_id,
+            ownership_proof=proof,
+            video_owned=True,
+            ownership="created_by_this_operation",
         ))
-        drive, bot = FakeDrive(), FakeBot()
+        drive = FakeDrive(metadata={
+            "VID": {
+                "id": "VID",
+                "name": "preexisting.mp4",
+                "trashed": False,
+                "parents": ["g10-p1"],
+                "appProperties": build_drive_app_properties(op_id, "g10-p1"),
+            }
+        })
+        bot = FakeBot()
         with patch.object(config, "UNDO_DELETE_PERMANENTLY", True), \
              patch.object(undo_admin, "get_drive_service", return_value=drive):
             undo_admin._handle_undo_yes(bot, entry_id)
