@@ -211,8 +211,17 @@ _write_env_json("GOOGLE_SERVICE_ACCOUNT_JSON", GOOGLE_SERVICE_ACCOUNT_FILE)
 
 
 
-# Full Drive scope is required to upload into folders that already exist.
+# Full Drive scope covers both Drive operations and native Google Docs index API access
+# with the existing per-Grade OAuth / service-account credentials.
 GOOGLE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+
+DOCX_INDEX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+GOOGLE_DOC_INDEX_MIME = "application/vnd.google-apps.document"
+SUPPORTED_INDEX_MIMES = (DOCX_INDEX_MIME, GOOGLE_DOC_INDEX_MIME)
+SUPPORTED_INDEX_TYPE_LABELS = {
+    DOCX_INDEX_MIME: "binary_docx",
+    GOOGLE_DOC_INDEX_MIME: "google_doc",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -470,6 +479,8 @@ if UNDO_DELETE_PERMANENTLY_REQUESTED and not UNDO_DELETE_PERMANENTLY:
     )
 
 # Operator-verified mapping only. Never infer folder or index IDs from Grade roots.
+# Keep existing schema without extra routing variables; each index_file_id is auto-detected
+# from Drive metadata as native Google Docs or binary DOCX.
 # JSON schema: {"G9":{"1":{"folder_id":"...","index_file_id":"...","name":"..."}},
 #               "G10":{"1":{"folder_id":"...","index_file_id":"...","name":"..."}}}
 import json as _json
@@ -552,7 +563,7 @@ WEBHOOK_HOST = os.getenv("WEBHOOK_HOST", "0.0.0.0")  # nosec B104
 # Validation
 # --------------------------------------------------------------------------- #
 def validate_part_routing_config() -> list[str]:
-    """Validate explicit Grade/Part folder and DOCX index mappings without fallbacks."""
+    """Validate explicit Grade/Part folder and index mappings (Google Docs or DOCX) without fallbacks."""
     problems: list[str] = []
     configured_index_ids: set[str] = set()
     configured_folder_ids: dict[str, str] = {}

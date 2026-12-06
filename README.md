@@ -1,6 +1,6 @@
 # Zoom-to-Drive Automation
 
-An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams approved videos directly to Google Drive (bypassing local disk storage), and updates `.docx` tracking files with the uploaded video links.
+An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams approved videos directly to Google Drive (bypassing local disk storage), and updates configured tracking indexes (binary `.docx` files or native Google Docs) with the uploaded video links.
 
 ## Features
 
@@ -9,8 +9,8 @@ An automated pipeline that fetches Zoom cloud recordings, routes them through a 
 - **Direct Streaming**: Uploads videos directly from Zoom to Google Drive without local storage
 - **Multi-Account Support**: Routes different class videos to different Google Drive accounts
 - **Auto-Session Numbering**: Automatically detects next session number in Drive folders
-- **Docx Integration**: Updates Word documents with hyperlinks to uploaded videos
-- **Undo Functionality**: Rollback uploads and docx changes via Telegram commands
+- **Index Integration**: Updates binary Word documents or native Google Docs with hyperlinks to uploaded videos
+- **Undo Functionality**: Rollback uploads and index changes via Telegram commands
 - **Resumable Uploads**: Handles network interruptions with automatic retry and resume
 
 ## Tech Stack
@@ -34,7 +34,8 @@ zoom-drive/
 ├── zoom_api.py          # Zoom Server-to-Server OAuth and recording fetch
 ├── drive_api.py         # Google Drive OAuth and resumable upload
 ├── telegram_bot.py      # Telegram bot with inline keyboards
-├── docx_updater.py      # Word document hyperlink management
+├── docx_updater.py      # Recording-index dispatcher and binary DOCX updater
+├── gdocs_updater.py     # Native Google Docs index updater
 ├── state.py             # Processed recording state persistence
 ├── undo_store.py        # Undo history management
 ├── models.py            # Data models (Recording, ApprovalRequest)
@@ -112,8 +113,8 @@ GOOGLE_TOKEN_G10_JSON='{"token":"..."}'
 GOOGLE_TOKEN_G9_JSON='{"token":"..."}'
 
 # Required: replace every placeholder with manually verified Drive IDs.
-# Each Part has its own video folder and binary DOCX index file ID.
-PART_ROUTING_JSON={"G9":{"1":{"folder_id":"VERIFIED_G9_PART1_FOLDER_ID","index_file_id":"VERIFIED_G9_PART1_DOCX_ID"}},"G10":{"1":{"folder_id":"VERIFIED_G10_PART1_FOLDER_ID","index_file_id":"VERIFIED_G10_PART1_DOCX_ID"}}}
+# Each Part has its own video folder and index file ID (native Google Docs or binary DOCX).
+PART_ROUTING_JSON={"G9":{"1":{"folder_id":"VERIFIED_G9_PART1_FOLDER_ID","index_file_id":"VERIFIED_G9_PART1_INDEX_ID"}},"G10":{"1":{"folder_id":"VERIFIED_G10_PART1_FOLDER_ID","index_file_id":"VERIFIED_G10_PART1_INDEX_ID"}}}
 
 # Do not set g9/g10 as destination IDs. These historical values are not assumed to be roots or Parts.
 ```
@@ -148,18 +149,18 @@ The cumulative session formula is:
 ```json
 {
   "G9": {
-    "1": {"folder_id": "VERIFIED_G9_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART1_DOCX_ID"},
-    "2": {"folder_id": "VERIFIED_G9_PART2_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART2_DOCX_ID"}
+    "1": {"folder_id": "VERIFIED_G9_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART1_INDEX_ID"},
+    "2": {"folder_id": "VERIFIED_G9_PART2_FOLDER_ID", "index_file_id": "VERIFIED_G9_PART2_INDEX_ID"}
   },
   "G10": {
-    "1": {"folder_id": "VERIFIED_G10_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G10_PART1_DOCX_ID"}
+    "1": {"folder_id": "VERIFIED_G10_PART1_FOLDER_ID", "index_file_id": "VERIFIED_G10_PART1_INDEX_ID"}
   }
 }
 ```
 
 Every Part key must be contiguous from `1`, and every destination must specify both IDs. Operators must manually verify each folder ID and index file ID in Google Drive. The bot refuses missing mappings; it does not fall back to a Grade folder or create Part folders.
 
-Only binary `.docx` indexes are supported for writing. Native Google Docs are explicitly rejected because this application does not currently use the Google Docs API. An index file must be in the configured Part folder, and the intended Session row/link is verified after writing.
+Both binary `.docx` indexes and native Google Docs (`application/vnd.google-apps.document`) are supported for writing. The configured `index_file_id` must be a non-trashed file inside the Part's `folder_id`; its MIME type is auto-detected, and the intended Session row/link is verified after writing.
 
 ### Upload lifecycle
 
@@ -205,7 +206,7 @@ python bot_runtime.py --bot
 - `/run 30` - Process last N days
 - `/run --dry` - Dry run (no uploads)
 - `/multi` - Upload same recording to multiple folders
-- `/undo` - Undo a recent upload + docx link
+- `/undo` - Undo a recent upload + index link
 - `/status` - Show processed recordings count
 - `/stats` - Detailed statistics
 - `/reset` - Back up and clear processed state after confirmation
@@ -226,7 +227,7 @@ python bot_runtime.py --bot
    - Go to Railway Dashboard → Variables
    - Add all environment variables from `.env`
    - For Google tokens, paste the JSON content as strings (not file paths)
-   - Set `PART_ROUTING_JSON` using manually verified video-folder and binary DOCX index IDs for every configured Grade/Part. Do not use historical `g9`/`g10` variables as upload destinations.
+   - Set `PART_ROUTING_JSON` using manually verified video-folder and index IDs for every configured Grade/Part. Do not use historical `g9`/`g10` variables as upload destinations.
 
 3. **Configure Persistent Storage** (recommended):
    - Railway's filesystem is ephemeral unless a Volume is attached.
@@ -271,7 +272,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
    Under the **Environment** tab, add your credentials:
    - `ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`, `ZOOM_USER_ID`
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-   - `PART_ROUTING_JSON` (operator-verified Part video-folder and DOCX-index IDs)
+   - `PART_ROUTING_JSON` (operator-verified Part video-folder and index IDs)
    - `GOOGLE_TOKEN_G10_JSON`, `GOOGLE_TOKEN_G9_JSON`, etc. (paste JSON string directly)
    - `ENABLE_HEALTH_CHECK=true`
    - `DATA_DIR=/app/data` (the path must be backed by an attached persistent disk for durable state)
@@ -293,7 +294,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
 2. **Filter**: Skips recordings already in `processed.json`
 3. **Approve**: Sends interactive messages to Telegram for user decision
 4. **Stream**: If approved, streams video directly from Zoom to Google Drive in chunks
-5. **Update**: On successful upload, updates `.docx` file with video hyperlink
+5. **Update**: On successful upload, updates the configured index file with the video hyperlink
 
 ## Railway Deployment Notes
 
@@ -315,7 +316,7 @@ Railway's filesystem is ephemeral - files are lost on each deployment. This affe
 All configuration must be set as Railway environment variables:
 - Zoom credentials (ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, ZOOM_CLIENT_SECRET, ZOOM_USER_ID)
 - Telegram credentials (TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
-- `PART_ROUTING_JSON` (operator-verified Grade/Part video-folder and DOCX-index IDs)
+- `PART_ROUTING_JSON` (operator-verified Grade/Part video-folder and index IDs)
 - Google OAuth tokens as JSON strings (GOOGLE_TOKEN_G10_JSON, etc.)
 
 ## Development Conventions
@@ -339,10 +340,10 @@ All configuration must be set as Railway environment variables:
   - Local: Run `python auth_all.py` to regenerate tokens
   - Railway: Verify token JSON strings are correctly formatted in environment variables
 
-### Docx Update Failures
+### Index Update Failures
 
 **Error**: "No row for session X"
-- **Solution**: Ensure the `.docx` file has a table with a "Session #" column matching the session number
+- **Solution**: Ensure the configured index file has a table with a "Session #" column matching the session number
 
 ### Telegram Not Responding
 

@@ -203,7 +203,9 @@ def _update_docx_after_upload(bot, drive, folder, rec, link, session_num) -> dic
     """Update DOCX file after upload and notify user."""
     from docx_updater import update_docx_in_drive
     log.info("Attempting to update docx in folder %s for session %d", folder["name"], session_num)
-    docx_info = update_docx_in_drive(drive, folder["id"], rec, link, session_num, index_file_id=folder["index_file_id"])
+    docx_info = update_docx_in_drive(
+        drive, folder["id"], rec, link, session_num, index_file_id=folder["index_file_id"], folder=folder,
+    )
     log.info("Docx update result for %s: status=%s", folder["name"], docx_info.get("status"))
     _notify_docx_result(bot, folder["name"], session_num, docx_info)
     return docx_info

@@ -25,6 +25,7 @@ def create_botkeep_deploy():
         "zoom_api.py",
         "drive_api.py",
         "docx_updater.py",
+        "gdocs_updater.py",
         "routing.py",
         "upload_lifecycle.py",
         "config.py",

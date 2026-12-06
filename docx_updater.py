@@ -1,23 +1,10 @@
 """
-docx_updater.py - put the uploaded video's link into the course-records .docx
-that lives next to the videos in Drive, and (new) revert that edit again.
+docx_updater.py - update and safely revert course-records indexes in Google Drive.
 
-Why this file was rewritten
----------------------------
-The old matcher failed with "Matching row not found or it already had a link":
-
-  * It tried the DATE as a fallback on every row, even rows whose Session #
-    clearly differed.  "4/10/2026" (Oct 4) matched a recording from Oct 10
-    because both "4" and "10" appear in it, so an earlier row that was already
-    linked "won" and the real row was never reached.
-  * It only looked at ``doc.tables[0]``.  The records docs repeat the title +
-    a new table on later pages (e.g. Crash: sessions 26-29 sit in a second
-    table that has no header row), so those sessions were never searched.
-  * It treated "already has a link" as an error.
-
-Now: every table is searched, the header row is optional, the Session # is the
-only thing that decides the row (date is used only for rows with no session
-number), and an already-linked row is reported, not raised.
+Supports both:
+- Native Google Docs (`application/vnd.google-apps.document`) via Google Docs API v1
+  (`gdocs_updater.py`) without converting or recreating the document IDs.
+- Binary Word `.docx` files (`DOCX_MIME`) via `python-docx`.
 """
 from __future__ import annotations
 
@@ -26,9 +13,8 @@ import io
 import logging
 import re
 import uuid
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import docx
 from docx.opc.constants import RELATIONSHIP_TYPE
@@ -38,9 +24,31 @@ from docx.shared import RGBColor
 from docx.text.run import Run
 from lxml import etree
 
-log = logging.getLogger("zoom_to_drive")
+import config
+from gdocs_updater import (
+    ConcurrentDocumentEditError,
+    DOCX_MIME,
+    GOOGLE_DOC_MIME,
+    LinkResult,
+    SUPPORTED_INDEX_MIMES,
+    TableCols as _Cols,
+    columns_from_header as _columns_from_header,
+    count_identity_matches_in_tables,
+    date_matches as _date_matches,
+    document_layout_from_rows,
+    find_matching_rows_in_tables,
+    is_header_row as _is_header_row,
+    is_session_header as _is_session_header,
+    norm_text as _norm,
+    revert_google_doc_in_drive,
+    session_matches as _session_matches,
+    table_columns_from_rows,
+    update_google_doc_in_drive,
+    verify_google_doc_index_link,
+    verify_target_row_identity_texts,
+)
 
-DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+log = logging.getLogger("zoom_to_drive")
 
 # The exact colour Google Docs gives text when you press Ctrl+K and add a link.
 GOOGLE_LINK_BLUE = RGBColor(0x11, 0x55, 0xCC)  # #1155CC
@@ -52,109 +60,22 @@ DEFAULT_LAYOUT = {"session": 0, "date": 1, "day": 2, "link": None}  # link = las
 # --------------------------------------------------------------------------- #
 # Table / row detection
 # --------------------------------------------------------------------------- #
-@dataclass
-class _Cols:
-    session: Optional[int]
-    date: Optional[int]
-    link: int
-
-
-@dataclass
-class LinkResult:
-    """Outcome of trying to link one session inside one document."""
-    status: str                      # updated | already_linked | conflict | ambiguous | not_found
-    detail: str = ""
-    # XML of everything that was in the Link cell before we touched it (undo).
-    original_cell_xml: list[str] = field(default_factory=list)
-    row_label: str = ""
-    row_identity_mode: str = ""      # "session" | "date"
-    row_date_text: str = ""          # Normalized date cell text when row_identity_mode == "date"
-
-
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text or "").strip().lower()
-
-
-def _is_session_header(h: str) -> bool:
-    return h.startswith("session") or h in ("#", "no", "no.", "s", "num", "number")
-
-
 def _row_texts(row) -> list[str]:
     return [_norm(c.text) for c in row.cells]
 
 
-def _is_header_row(texts: list[str]) -> bool:
-    """A header row mentions 'link' but has no bare session number in it."""
-    if not any("link" in t for t in texts):
-        return False
-    return not any(re.fullmatch(r"s?\s*\d+", t) for t in texts)
-
-
-def _columns_from_header(texts: list[str]) -> Optional[_Cols]:
-    link = next((i for i, t in enumerate(texts) if "link" in t), None)
-    if link is None:
-        return None
-    session = next((i for i, t in enumerate(texts) if _is_session_header(t)), None)
-    date = next((i for i, t in enumerate(texts) if t == "date" or t.startswith("date")), None)
-    return _Cols(session, date, link)
+def _docx_rows_grid(doc) -> list[list[list[str]]]:
+    return [[[c.text for c in row.cells] for row in table.rows] for table in doc.tables]
 
 
 def _document_layout(doc) -> _Cols:
     """Column layout taken from the first table that has a real header row."""
-    for table in doc.tables:
-        if table.rows:
-            texts = _row_texts(table.rows[0])
-            if _is_header_row(texts):
-                cols = _columns_from_header(texts)
-                if cols:
-                    return cols
-    return _Cols(DEFAULT_LAYOUT["session"], DEFAULT_LAYOUT["date"], -1)  # -1 = last col
+    return document_layout_from_rows(_docx_rows_grid(doc))
 
 
 def _table_columns(table, layout: _Cols) -> tuple[Optional[_Cols], int]:
     """Return (columns, first_data_row_index) for a table, or (None, 0) if unusable."""
-    if not table.rows:
-        return None, 0
-    texts = _row_texts(table.rows[0])
-    ncols = len(texts)
-    if _is_header_row(texts):
-        cols = _columns_from_header(texts)
-        return (cols, 1) if cols else (None, 0)
-
-    # Header-less table: reuse the layout from the rest of the document.
-    link = layout.link if 0 <= layout.link < ncols else ncols - 1
-    session = layout.session if layout.session is not None and layout.session < ncols else None
-    date = layout.date if layout.date is not None and layout.date < ncols else None
-    if ncols < 2:
-        return None, 0
-    return _Cols(session, date, link), 0
-
-
-def _session_matches(text: str, session_num: int) -> bool:
-    m = re.fullmatch(r"s?\s*0*(\d+)", (text or "").strip(), re.IGNORECASE)
-    matches = bool(m) and int(m.group(1)) == session_num
-    log.debug("Session matching: text='%s', session_num=%d, match=%s, extracted=%s",
-              text, session_num, matches, int(m.group(1)) if m else None)
-    return matches
-
-
-def _date_matches(text: str, when: Optional[datetime]) -> bool:
-    """True if the cell date equals `when`, reading d/m/y or m/d/y (also 'm-d')."""
-    if not when:
-        return False
-    nums = [int(n) for n in re.findall(r"\d+", text or "")]
-    if len(nums) < 2:
-        return False
-    a, b = nums[0], nums[1]
-    matches = (a, b) in ((when.day, when.month), (when.month, when.day))
-    log.debug("Date matching: text='%s', nums=%s, when=%s, matches=%s", text, nums, when, matches)
-    if not matches:
-        return False
-    if len(nums) >= 3 and nums[2] % 100 != when.year % 100:
-        log.debug("Year mismatch: nums[2]=%s %% 100 = %s != when.year %% 100 = %s",
-                  nums[2], nums[2] % 100, when.year % 100)
-        return False
-    return True
+    return table_columns_from_rows([[c.text for c in row.cells] for row in table.rows], layout)
 
 
 _HYPERLINK_XPATH = (
@@ -173,35 +94,14 @@ def _find_row_with_identity(
     when: Optional[datetime],
 ) -> tuple[Optional[object], str, Optional[object], bool, str, str]:
     """Locate exactly one intended Link cell and record how that row was identified."""
-    layout = _document_layout(doc)
+    hits, layout = find_matching_rows_in_tables(_docx_rows_grid(doc), session_num, when)
     log.info("Document layout: session_col=%s, date_col=%s, link_col=%s", layout.session, layout.date, layout.link)
-    session_hits, date_hits = [], []
-
-    for ti, table in enumerate(doc.tables, start=1):
-        cols, start = _table_columns(table, layout)
-        if not cols:
-            continue
-        for ri in range(start, len(table.rows)):
-            cells = table.rows[ri].cells
-            if cols.link >= len(cells):
-                continue
-            link_cell = cells[cols.link]
-            label = f"table {ti}, row {ri + 1}"
-            sess_text = cells[cols.session].text if cols.session is not None and cols.session < len(cells) else ""
-            has_session_value = bool(re.search(r"\d", sess_text))
-            if has_session_value:
-                if _session_matches(sess_text, session_num):
-                    session_hits.append((link_cell, label, "session", ""))
-            elif cols.date is not None and cols.date < len(cells):
-                if _date_matches(cells[cols.date].text, when):
-                    date_hits.append((link_cell, label, "date", _norm(cells[cols.date].text)))
-
-    hits = session_hits or date_hits
     if len(hits) > 1:
         return None, f"ambiguous: {len(hits)} rows match session {session_num}", None, True, "", ""
     if not hits:
         return None, "", None, False, "", ""
-    cell, label, mode, date_text = hits[0]
+    ti, ri, link_col, label, mode, date_text = hits[0]
+    cell = doc.tables[ti - 1].rows[ri].cells[link_col]
     if not _cell_has_link(cell):
         return cell, label, None, False, mode, date_text
     return None, label, cell, False, mode, date_text
@@ -331,23 +231,13 @@ def _verify_target_row_identity(
     row_date_text: Optional[str],
 ) -> bool:
     """Fail-closed check that target row still satisfies the recorded session or date identity."""
-    if row_mode == "session":
-        if session_num is None or cols.session is None or cols.session >= len(cells):
-            return False
-        sess_text = cells[cols.session].text
-        if not re.search(r"\d", sess_text):
-            return False
-        return _session_matches(sess_text, session_num)
-    if row_mode == "date":
-        if not row_date_text or not row_date_text.strip():
-            return False
-        if cols.date is None or cols.date >= len(cells):
-            return False
-        if cols.session is not None and cols.session < len(cells):
-            if re.search(r"\d", cells[cols.session].text):
-                return False
-        return _norm(cells[cols.date].text) == _norm(row_date_text)
-    return False
+    return verify_target_row_identity_texts(
+        cols,
+        [c.text for c in cells],
+        session_num=session_num,
+        row_mode=row_mode,
+        row_date_text=row_date_text,
+    )
 
 
 def _locate_exact_cell_for_revert(
@@ -358,7 +248,7 @@ def _locate_exact_cell_for_revert(
     row_mode: str = "session",
     row_date_text: Optional[str] = None,
 ):
-    """Locate exact target Link cell by saved coordinates and verify strict row identity."""
+    """Locate exact target Link cell by saved coordinates and verify unique strict row identity."""
     match = _ROW_LABEL_RE.fullmatch(row_label or "")
     if not match:
         return None
@@ -382,6 +272,13 @@ def _locate_exact_cell_for_revert(
         row_mode=row_mode,
         row_date_text=row_date_text,
     ):
+        return None
+    if count_identity_matches_in_tables(
+        _docx_rows_grid(doc),
+        session_num=session_num,
+        row_mode=row_mode,
+        row_date_text=row_date_text,
+    ) != 1:
         return None
     return cells[cols.link]
 
@@ -544,6 +441,49 @@ def _verify_index_link(drive, file_id: str, session_num: int, url: str, when: Op
     return ok
 
 
+def _resolve_docs_client(docs: Any, folder_id: str, folder: Optional[dict] = None) -> Any:
+    """Resolve Google Docs API v1 client from explicit argument or matching Grade credentials."""
+    if docs is not None:
+        return docs
+    from drive_api import get_docs_service
+
+    auth_folder = folder
+    if auth_folder is None:
+        for grade, parts in (config.PART_ROUTING or {}).items():
+            if not isinstance(parts, dict):
+                continue
+            for dest in parts.values():
+                if isinstance(dest, dict) and str(dest.get("folder_id", "")).strip() == folder_id:
+                    target_code = str(grade).upper()
+                    auth_folder = next(
+                        (val for val in config.FOLDERS.values() if str(val.get("code", "")).upper() == target_code),
+                        None,
+                    )
+                    break
+            if auth_folder is not None:
+                break
+    return get_docs_service(auth_folder)
+
+
+def _fetch_verified_index_metadata(drive, folder_id: str, index_file_id: str) -> dict[str, Any]:
+    """Fetch and fail-closed validate live Drive metadata for one configured index file."""
+    metadata = drive.files().get(
+        fileId=index_file_id, fields="id,name,mimeType,parents,trashed", supportsAllDrives=True
+    ).execute()
+    if not isinstance(metadata, dict) or metadata.get("id") != index_file_id:
+        raise ValueError("Configured index metadata ID mismatch.")
+    if metadata.get("trashed"):
+        raise ValueError(f"Configured index file {index_file_id} is in the Drive Bin.")
+    if folder_id not in (metadata.get("parents") or []):
+        raise ValueError(f"Configured index file {index_file_id} is not verified inside destination folder {folder_id}.")
+    if metadata.get("mimeType") not in SUPPORTED_INDEX_MIMES:
+        raise ValueError(
+            f"Unsupported recording-index MIME type {metadata.get('mimeType')!r}; "
+            "expected native Google Docs or binary DOCX."
+        )
+    return metadata
+
+
 def verify_configured_index_link(
     drive,
     folder_id: str,
@@ -551,24 +491,29 @@ def verify_configured_index_link(
     session_num: int,
     web_view_link: str,
     when: Optional[datetime] = None,
+    *,
+    docs: Any = None,
+    folder: Optional[dict] = None,
 ) -> tuple[bool, str]:
     """Independently verify live Drive metadata and hyperlink presence for an already-completed index entry."""
     if not index_file_id or not web_view_link:
         return False, "Missing configured index_file_id or web_view_link."
     try:
-        metadata = drive.files().get(
-            fileId=index_file_id, fields="id,name,mimeType,parents,trashed", supportsAllDrives=True
-        ).execute()
+        metadata = _fetch_verified_index_metadata(drive, folder_id, index_file_id)
     except Exception as exc:
-        return False, f"Could not fetch live index metadata: {exc}"
-    if not isinstance(metadata, dict) or metadata.get("id") != index_file_id:
-        return False, "Configured index metadata ID mismatch."
-    if metadata.get("trashed"):
-        return False, f"Configured index file {index_file_id} is in the Drive Bin."
-    if folder_id not in (metadata.get("parents") or []):
-        return False, f"Configured index file {index_file_id} is not inside configured folder {folder_id}."
-    if metadata.get("mimeType") != DOCX_MIME:
-        return False, f"Unsupported recording-index MIME type {metadata.get('mimeType')!r}."
+        return False, f"{exc}"
+    mime = metadata.get("mimeType")
+    if mime == GOOGLE_DOC_MIME:
+        try:
+            docs_client = _resolve_docs_client(docs, folder_id, folder=folder)
+            ok, label, _snap, _mode, _date, _rev = verify_google_doc_index_link(
+                docs_client, index_file_id, session_num, web_view_link, when,
+            )
+        except Exception as exc:
+            return False, f"Could not inspect native Google Doc index content: {exc}"
+        if not ok:
+            return False, f"Recording index does not contain verified link for session {session_num}."
+        return True, label or "OK"
     try:
         ok, label, _ = _verify_index_link_and_capture(drive, index_file_id, session_num, web_view_link, when)
     except Exception as exc:
@@ -578,42 +523,26 @@ def verify_configured_index_link(
     return True, label or "OK"
 
 
-def update_docx_in_drive(
+def _update_binary_docx_in_drive(
     drive,
     folder_id: str,
+    file_name: str,
     rec,
     web_view_link: str,
     session_num: int,
-    index_file_id: Optional[str] = None,
-    before_write: Optional[Callable[[dict], None]] = None,
-    operation_id: Optional[str] = None,
+    index_file_id: str,
+    before_write: Optional[Callable[[dict], None]],
+    operation_id: Optional[str],
 ) -> dict:
-    """Update and read-back verify one explicitly configured binary DOCX index file."""
-    if not web_view_link:
-        return {"status": "skipped", "detail": "no link to insert"}
-    if not index_file_id:
-        raise ValueError("An explicit, operator-verified index_file_id is required for this destination.")
-    metadata = drive.files().get(
-        fileId=index_file_id, fields="id,name,mimeType,parents,trashed", supportsAllDrives=True
-    ).execute()
-    if metadata.get("trashed"):
-        raise ValueError(f"Configured index file {index_file_id} is in the Drive Bin.")
-    parents = metadata.get("parents") or []
-    if folder_id not in parents:
-        raise ValueError(f"Configured index file {index_file_id} is not verified inside destination folder {folder_id}.")
-    if metadata.get("mimeType") != DOCX_MIME:
-        if metadata.get("mimeType") == "application/vnd.google-apps.document":
-            raise ValueError("Native Google Docs indexes are not supported for writes; use a binary DOCX index.")
-        raise ValueError(f"Unsupported recording-index MIME type {metadata.get('mimeType')!r}; expected DOCX.")
-    file_info = {"id": index_file_id, "name": metadata.get("name", index_file_id)}
     doc = docx.Document(_download(drive, index_file_id))
     when = rec.local_start()
     result = link_session_in_document(doc, session_num, web_view_link, when)
     info: dict = {
         "status": result.status,
         "detail": result.detail,
-        "file_id": file_info["id"],
-        "file_name": file_info["name"],
+        "index_kind": "docx",
+        "file_id": index_file_id,
+        "file_name": file_name,
         "session_number": session_num,
         "row_label": result.row_label,
         "docx_row_mode": result.row_identity_mode,
@@ -621,10 +550,10 @@ def update_docx_in_drive(
     }
     if result.status == "updated":
         if before_write is not None:
-            # Save the exact pre-change cell before any Drive write (Stage 1 snapshot).
             before_write({
+                "index_kind": "docx",
                 "file_id": index_file_id,
-                "file_name": file_info["name"],
+                "file_name": file_name,
                 "original_cell_xml": result.original_cell_xml,
                 "row_label": result.row_label,
                 "row_identity_mode": result.row_identity_mode,
@@ -650,7 +579,6 @@ def update_docx_in_drive(
         info["detail"] = result.detail + " (read-back verified)"
         op_id = operation_id or uuid.uuid4().hex
         info["operation_id"] = op_id
-        import config
         if config.parse_undo_ownership_hmac_secret(config.UNDO_OWNERSHIP_HMAC_SECRET) is not None:
             from undo_ownership import create_docx_completion_receipt, create_docx_undo_proof
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -690,6 +618,45 @@ def update_docx_in_drive(
         info["docx_row_mode"] = verified_mode or result.row_identity_mode
         info["docx_row_date"] = verified_date if verified_mode else result.row_date_text
     return info
+
+
+def update_docx_in_drive(
+    drive,
+    folder_id: str,
+    rec,
+    web_view_link: str,
+    session_num: int,
+    index_file_id: Optional[str] = None,
+    before_write: Optional[Callable[[dict], None]] = None,
+    operation_id: Optional[str] = None,
+    *,
+    docs: Any = None,
+    folder: Optional[dict] = None,
+) -> dict:
+    """Update and read-back verify one explicitly configured index file (Google Docs or DOCX)."""
+    if not web_view_link:
+        return {"status": "skipped", "detail": "no link to insert"}
+    if not index_file_id:
+        raise ValueError("An explicit, operator-verified index_file_id is required for this destination.")
+    metadata = _fetch_verified_index_metadata(drive, folder_id, index_file_id)
+    file_name = metadata.get("name", index_file_id)
+    mime = metadata.get("mimeType")
+    if mime == GOOGLE_DOC_MIME:
+        docs_client = _resolve_docs_client(docs, folder_id, folder=folder)
+        return update_google_doc_in_drive(
+            docs=docs_client,
+            file_id=index_file_id,
+            file_name=file_name,
+            folder_id=folder_id,
+            rec=rec,
+            web_view_link=web_view_link,
+            session_num=session_num,
+            before_write=before_write,
+            operation_id=operation_id,
+        )
+    return _update_binary_docx_in_drive(
+        drive, folder_id, file_name, rec, web_view_link, session_num, index_file_id, before_write, operation_id,
+    )
 
 
 def revert_docx_in_drive(

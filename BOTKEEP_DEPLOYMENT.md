@@ -89,7 +89,7 @@ Example (replace every placeholder with a verified Drive ID):
 {"G9":{"1":{"folder_id":"G9_PART1_FOLDER_ID","index_file_id":"G9_PART1_DOCX_ID"}},"G10":{"1":{"folder_id":"G10_PART1_FOLDER_ID","index_file_id":"G10_PART1_DOCX_ID"}}}
 ```
 
-Part keys must be contiguous from `1`. G9 uses 4 sessions per Part and G10 uses 10 sessions per Part. Only binary `.docx` indexes are supported; native Google Docs require a separately implemented Docs API writer.
+Part keys must be contiguous from `1`. G9 uses 4 sessions per Part and G10 uses 10 sessions per Part. Only supported index files are accepted: native Google Docs (`application/vnd.google-apps.document`) and binary `.docx`. Each index must be shared with the bot's Google account and reside in its configured Part folder.
 
 ### Google OAuth Tokens
 You have two options:

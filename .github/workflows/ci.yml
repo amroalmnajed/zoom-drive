@@ -51,7 +51,7 @@ jobs:
             bad = zf.testzip()
             assert bad is None, f"CRC check failed for {bad}"
             names = set(zf.namelist())
-            for req in ("backup_restore.py", "undo_ownership.py", "requirements.txt", "env.example", "bot_runtime.py"):
+            for req in ("backup_restore.py", "undo_ownership.py", "gdocs_updater.py", "docx_updater.py", "requirements.txt", "env.example", "bot_runtime.py"):
                 assert req in names, f"Missing required entry {req}"
             forbidden_exact = {
                 ".env", "processed.json", "undo_history.json", "credentials.json",
@@ -137,7 +137,7 @@ jobs:
     - name: Verify Python version and runtime imports
       run: |
         docker run --rm zoom-drive:ci python --version | grep -q "3.11"
-        docker run --rm zoom-drive:ci python -c "import bot_runtime, telegram_bot, backup_restore, undo_ownership, undo_admin, health_check, state, undo_store, drive_api, zoom_api, routing, upload_lifecycle"
+        docker run --rm zoom-drive:ci python -c "import bot_runtime, telegram_bot, backup_restore, undo_ownership, undo_admin, health_check, state, undo_store, drive_api, zoom_api, routing, upload_lifecycle, docx_updater, gdocs_updater"
 
     - name: Verify refusal on missing configuration and on unmounted storage
       run: |

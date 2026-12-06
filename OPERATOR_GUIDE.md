@@ -6,12 +6,12 @@ This guide explains how to configure, test, deploy, monitor, back up, restore, a
 
 ## 1. What the Application Does
 
-`zoom-drive` automates moving Zoom cloud recordings into Google Drive and recording video links into Word (`.docx`) index files via an interactive Telegram bot:
+`zoom-drive` automates moving Zoom cloud recordings into Google Drive and recording video links into configured index files (native Google Docs or binary `.docx`) via an interactive Telegram bot:
 
 1. Fetches recent Zoom cloud recordings (`zoom_api.py`).
 2. Shows pending recordings to an authorized human in Telegram (`telegram_bot.py`).
 3. Streams approved recordings directly from Zoom to a Grade/Part Google Drive folder using resumable uploads (`drive_api.py`, `upload_lifecycle.py`) without writing temporary video files to disk.
-4. Inserts and read-back verifies the hyperlink inside the configured binary `.docx` index file (`docx_updater.py`).
+4. Inserts and read-back verifies the hyperlink inside the configured index file (`docx_updater.py`, which dispatches native Google Docs to `gdocs_updater.py`).
 5. Stores recording status (`processed.json`), Undo history (`undo_history.json`), and cryptographic ownership/completion proofs so `/undo`, `/backup`, and `/restore` operate safely.
 
 ---
@@ -36,7 +36,7 @@ Start from `env.example` (never commit `.env` or real secrets to Git):
 | `TELEGRAM_BOT_TOKEN` | Yes | Token from `@BotFather`. |
 | `TELEGRAM_CHAT_ID` | Yes | Numeric private or group chat ID where the bot posts (`-100...` for supergroups). |
 | `TELEGRAM_AUTHORIZED_USER_IDS` | Yes | Comma-separated **positive numeric Telegram user IDs** allowed to control the bot (never put a group chat ID here). |
-| `PART_ROUTING_JSON` | Yes | JSON map of manually verified Drive `folder_id` and binary `.docx` `index_file_id` per Grade (`G9`, `G10`) and Part (`"1"`, `"2"`, ...). |
+| `PART_ROUTING_JSON` | Yes | JSON map of manually verified Drive `folder_id` and supported `index_file_id` (native Google Docs or binary `.docx`) per Grade (`G9`, `G10`) and Part (`"1"`, `"2"`, ...). |
 | `UNDO_OWNERSHIP_HMAC_SECRET` | Yes | 64+ hex characters (minimum 256 bits) generated with `secrets.token_hex(32)` to HMAC-sign proofs, receipts, and backups. |
 | `GOOGLE_AUTH_MODE` | Yes | `oauth` (default, per-Grade token JSON) or `service_account`. |
 | `GOOGLE_TOKEN_G9_JSON` / `GOOGLE_TOKEN_G10_JSON` or `GOOGLE_SERVICE_ACCOUNT_JSON` | Yes | Single-line JSON credentials injected via secret env vars in cloud deployments. |
@@ -57,7 +57,7 @@ Run this in **Windows PowerShell** (using your project `.venv`) to generate a 25
 Important rules:
 - Paste the generated 64-character hex string into your hosting secret manager (`UNDO_OWNERSHIP_HMAC_SECRET`) or local `.env` only.
 - Weak/short/placeholder secrets (e.g., `replace_with_64_hex_char_random_secret`, sequential hex bytes, repeated patterns) are rejected at startup and by `/readyz`.
-- Never store this secret inside `.docx` files, `processed.json`, `undo_history.json`, backup ZIPs, logs, or Git.
+- Never store this secret inside index files, `processed.json`, `undo_history.json`, backup ZIPs, logs, or Git.
 
 ---
 
@@ -80,12 +80,12 @@ Important rules:
 - **Strict rules:**
   - Part keys must start at `"1"` and remain contiguous (`"1"`, `"2"`, `"3"`, ...).
   - Every Part must specify a manually verified `folder_id` and `index_file_id` (no duplicate folder IDs or duplicate index IDs across Parts).
-  - **Binary `.docx` only:** Google Docs (`application/vnd.google-apps.document`) are refused because native Docs writing is unsupported. Each binary `.docx` index must reside directly inside its Part's `folder_id`.
+  - **Supported index types:** native Google Docs (`application/vnd.google-apps.document`) and binary `.docx` files are supported. Each index must reside directly inside its Part's `folder_id` and be shared with the Google account used for that Grade.
 
 Example format (replace every `VERIFIED_...` ID with your real Google Drive IDs):
 
 ```json
-{"G9":{"1":{"folder_id":"VERIFIED_G9_P1_FOLDER_ID","index_file_id":"VERIFIED_G9_P1_DOCX_ID"}},"G10":{"1":{"folder_id":"VERIFIED_G10_P1_FOLDER_ID","index_file_id":"VERIFIED_G10_P1_DOCX_ID"}}}
+{"G9":{"1":{"folder_id":"VERIFIED_G9_P1_FOLDER_ID","index_file_id":"VERIFIED_G9_P1_INDEX_ID"}},"G10":{"1":{"folder_id":"VERIFIED_G10_P1_FOLDER_ID","index_file_id":"VERIFIED_G10_P1_INDEX_ID"}}}
 ```
 
 ---
@@ -96,7 +96,7 @@ Example format (replace every `VERIFIED_...` ID with your real Google Drive IDs)
   - Run `.\.venv\Scripts\python.exe auth_all.py` locally once per Grade account to generate `token_*.json` (`credentials.json` is excluded from Git).
   - For Render/Railway/Botkeep, minify each token JSON into a single-line string and set `GOOGLE_TOKEN_G9_JSON` and `GOOGLE_TOKEN_G10_JSON` in secret env vars.
 - **Service Account mode (`GOOGLE_AUTH_MODE=service_account`):**
-  - Share every destination folder and `.docx` index file with the service account email, then paste the single-line JSON into `GOOGLE_SERVICE_ACCOUNT_JSON`.
+  - Share every destination folder and index file (native Google Docs or binary `.docx`) with the service account email, then paste the single-line JSON into `GOOGLE_SERVICE_ACCOUNT_JSON`.
 
 ---
 
@@ -115,9 +115,9 @@ Example format (replace every `VERIFIED_...` ID with your real Google Drive IDs)
    - Enforces archive size limits, rejects symlinks/directories/path traversal/unsupported compression/encryption, checks CRC-32, rejects duplicate JSON keys and `NaN`/`Infinity`, validates both schemas & versions, and verifies the HMAC-signed `backup_manifest.json` SHA-256 hashes (legacy unsigned ZIPs are rejected by default).
    - **Forces all restored terminal/hiding processing statuses (e.g., `uploaded`, `verified`, `skipped`, `partial`) into `needs_revalidation`** so stale/restored backups cannot hide recordings from `/run`.
    - Stages and atomically swaps both state files using a rollback journal (`.restore_tx_journal.json`). If a crash happens mid-restore, `bot_runtime.py` automatically rolls back or finalizes cleanup on startup before accepting commands.
-3. On the next `/run`, every `needs_revalidation` recording is **independently verified against live Google Drive and the binary `.docx` index**:
-   - Valid video + ownership metadata + matching `.docx` link -> promoted back to `verified` without uploading a duplicate video.
-   - Missing `.docx` link with valid video -> repairs the `.docx` without re-uploading the video.
+3. On the next `/run`, every `needs_revalidation` recording is **independently verified against live Google Drive and the configured index**:
+   - Valid video + ownership metadata + matching index link -> promoted back to `verified` without uploading a duplicate video.
+   - Missing index link with valid video -> repairs the index without re-uploading the video.
    - Missing/trashed/mismatched Drive video -> marked `failed` and stays visible for operator inspection (never hidden).
 
 ---
@@ -127,24 +127,22 @@ Example format (replace every `VERIFIED_...` ID with your real Google Drive IDs)
 - Do **not** auto-rotate `UNDO_OWNERSHIP_HMAC_SECRET` on restarts or deploys.
 - Changing `UNDO_OWNERSHIP_HMAC_SECRET` immediately invalidates every signature created with the old secret:
   - Previously created signed backup `.zip` files will be **rejected** by `/restore`.
-  - Historical `undo_history.json` ownership proofs, DOCX proofs/receipts, and action receipts will fail HMAC verification, turning those historical Undo entries non-destructive (`Nothing was changed`).
+  - Historical `undo_history.json` ownership proofs, index proofs/receipts, and action receipts will fail HMAC verification, turning those historical Undo entries non-destructive (`Nothing was changed`).
 - If rotation is required (e.g., secret leak), first finish any pending `/undo` operations and take a clean backup awareness snapshot, rotate the secret, redeploy, and send `/backup` to create a newly signed backup under the new key.
 
 ---
 
-## 11. How Undo Ownership & DOCX Safety Are Verified
+## 11. How Undo Ownership & Index Safety Are Verified
 
 - **Video deletion/trashing (`/undo`):** Requires BOTH a valid HMAC-signed `ownership_proof` (bound to `file_id`, `operation_id`, `destination_folder_id`) AND matching live Drive metadata (`appProperties` marker/operation/destination, live parent folder, not tampered). Reused pre-existing Drive files never receive ownership proofs and are never trashed or deleted. Default action moves the video to Drive Bin; permanent deletion requires dual env flags plus a second Telegram confirmation button.
-- **DOCX revert safety:** Uses two-stage proofs:
-  1. **Stage 1 (`docx_undo_proof`):** Pre-write snapshot signed before uploading to Drive, preserving `original_cell_xml`.
-  2. **Stage 2 (`docx_completion_receipt`):** Issued **only** after DOCX upload and read-back verification succeed, binding `post_cell_xml`.
-  On Undo, live Drive metadata, configured `PART_ROUTING_JSON`, exact `table`/`row` coordinates, strict **Session #** (blank/cleared/changed/moved rows fail closed) or authenticated **Date** row identity, target hyperlink URL, and unmodified `post_cell_xml` must all agree—otherwise Undo aborts (`CELL_MODIFIED`) without overwriting human edits or trashing the video.
+- **Index revert safety:** Uses two-stage proofs. Binary `.docx` indexes use `docx_undo_proof` (pre-write snapshot preserving `original_cell_xml`) and `docx_completion_receipt` (post-write `post_cell_xml` after upload and read-back verification). Native Google Docs indexes use `gdoc_undo_proof`/`gdoc_completion_receipt` with original/post cell snapshots and revision IDs.
+  On Undo, live Drive metadata, configured `PART_ROUTING_JSON`, the index's supported MIME/kind, exact `table`/`row` coordinates or authenticated **Date** row identity, target hyperlink URL, and unmodified post-write snapshot/revision must all agree—otherwise Undo aborts (`CELL_MODIFIED`) without overwriting human edits or trashing the video.
 
 ---
 
 ## 12. Legacy Unsigned Undo Records
 
-Historical Undo records created before cryptographic signing (or entries whose files pre-existed in Drive) stay **visible** in `/undo` history for auditability, but they remain **strictly non-destructive**: tapping Undo on them reports why no Drive deletion or `.docx` write is authorized and leaves both Drive and local state untouched.
+Historical Undo records created before cryptographic signing (or entries whose files pre-existed in Drive) stay **visible** in `/undo` history for auditability, but they remain **strictly non-destructive**: tapping Undo on them reports why no Drive deletion or index write is authorized and leaves both Drive and local state untouched.
 
 ---
 
@@ -290,15 +288,15 @@ Inspect `/readyz` JSON response `checks`:
 ## 22. Avoiding Accidental Duplicate Processing & Handling Restored Backups
 
 - Run strictly **one** bot process (`python bot_runtime.py --bot`) per `DATA_DIR` (`Procfile` defines `web`/`worker` options—never enable both simultaneously on the same filesystem).
-- After `/restore`, restored recordings intentionally appear as `needs_revalidation` and are **not hidden**. Run `/run` in Telegram: recordings whose live Drive video, ownership metadata, and binary `.docx` link still verify are re-promoted cleanly without re-uploading videos.
+- After `/restore`, restored recordings intentionally appear as `needs_revalidation` and are **not hidden**. Run `/run` in Telegram: recordings whose live Drive video, ownership metadata, and configured index link still verify are re-promoted cleanly without re-uploading videos.
 
 ---
 
 ## 23. Operations That Must NEVER Be Performed Manually
 
 - Never commit `.env`, `credentials.json`, `token*.json`, `service_account.json`, `processed.json`, `undo_history.json`, `.bot_runtime.lock`, or `.restore_tx*`.
-- Never place `UNDO_OWNERSHIP_HMAC_SECRET` inside a backup ZIP, `.docx`, `processed.json`, or `undo_history.json`.
+- Never place `UNDO_OWNERSHIP_HMAC_SECRET` inside a backup ZIP, index file, `processed.json`, or `undo_history.json`.
 - Never manually edit `processed.json`, `undo_history.json`, or delete `.restore_tx_journal.json` while the bot is running (or without understanding crash recovery).
-- Never convert a Part's binary `.docx` recording index into a native Google Doc or move it outside the Part's `folder_id`.
+- Never replace or move a Part's configured index file (native Google Doc or binary `.docx`) outside its `folder_id` without updating `PART_ROUTING_JSON`.
 - Never strip `appProperties` (`zoom_drive_owner`, `zoom_drive_op_id`, `zoom_drive_dest_id`) from bot-uploaded videos if you want `/undo` to remain capable of trashing them.
 - Never scale container replicas > 1 against local `/app/data` disk or set `REQUIRE_PERSISTENT_STORAGE=false` in Docker/Render production deployments.

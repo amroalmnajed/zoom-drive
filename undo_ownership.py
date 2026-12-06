@@ -23,7 +23,19 @@ DOCX_UNDO_SCHEMA_VERSION = 1
 DOCX_UNDO_PURPOSE = "zoom_drive_docx_undo_v1"
 DOCX_COMPLETION_SCHEMA_VERSION = 1
 DOCX_COMPLETION_PURPOSE = "zoom_drive_docx_completion_v1"
-DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+DOCX_MIME = config.DOCX_INDEX_MIME
+GOOGLE_DOC_MIME = config.GOOGLE_DOC_INDEX_MIME
+SUPPORTED_INDEX_MIMES = frozenset({DOCX_MIME, GOOGLE_DOC_MIME})
+VALID_INDEX_KINDS = frozenset({"docx", "google_doc"})
+
+GDOC_UNDO_SCHEMA_VERSION = 1
+GDOC_UNDO_PURPOSE = "zoom_drive_gdoc_undo_v1"
+GDOC_COMPLETION_SCHEMA_VERSION = 1
+GDOC_COMPLETION_PURPOSE = "zoom_drive_gdoc_completion_v1"
+
+INDEX_ACTION_RECEIPT_SCHEMA_VERSION = 1
+INDEX_ACTION_RECEIPT_PURPOSE = "zoom_drive_index_action_receipt_v1"
+VALID_INDEX_ACTION_STATUSES = frozenset({"pending_revert", "reverted"})
 
 BACKUP_MANIFEST_SCHEMA_VERSION = 1
 BACKUP_FORMAT_VERSION = 1
@@ -155,6 +167,11 @@ def hash_original_cell_xml(original_cell_xml: object) -> str:
     return hash_cell_xml(original_cell_xml, label="original_cell_xml")
 
 
+def hash_cell_snapshot(cell_snapshot: object, *, label: str = "cell_snapshot") -> str:
+    """Return canonical SHA-256 hex digest of canonical Google Docs paragraph snapshots."""
+    return hash_cell_xml(cell_snapshot, label=label)
+
+
 VALID_DOCX_ROW_MODES = frozenset({"session", "date"})
 
 
@@ -205,6 +222,67 @@ def canonical_docx_completion_payload(receipt: dict[str, Any]) -> bytes:
         "original_cell_xml_sha256": receipt["original_cell_xml_sha256"],
         "post_cell_xml_sha256": receipt["post_cell_xml_sha256"],
         "created_at": receipt["created_at"],
+    }
+    return json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def canonical_gdoc_undo_payload(proof: dict[str, Any]) -> bytes:
+    """Build canonical JSON bytes binding Google Docs Stage 1 pre-write snapshot restoration fields."""
+    canonical_obj = {
+        "schema_version": proof["schema_version"],
+        "purpose": proof["purpose"],
+        "index_kind": proof["index_kind"],
+        "index_file_id": proof["index_file_id"],
+        "destination_folder_id": proof["destination_folder_id"],
+        "operation_id": proof["operation_id"],
+        "session_number": proof["session_number"],
+        "row_label": proof["row_label"],
+        "row_identity_mode": proof["row_identity_mode"],
+        "row_date_text": proof["row_date_text"],
+        "link": proof["link"],
+        "pre_revision_id": proof["pre_revision_id"],
+        "original_cell_snapshot_sha256": proof["original_cell_snapshot_sha256"],
+        "created_at": proof["created_at"],
+    }
+    return json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def canonical_gdoc_completion_payload(receipt: dict[str, Any]) -> bytes:
+    """Build canonical JSON bytes binding Google Docs Stage 2 verified post-write completion state."""
+    canonical_obj = {
+        "schema_version": receipt["schema_version"],
+        "purpose": receipt["purpose"],
+        "index_kind": receipt["index_kind"],
+        "index_file_id": receipt["index_file_id"],
+        "destination_folder_id": receipt["destination_folder_id"],
+        "operation_id": receipt["operation_id"],
+        "session_number": receipt["session_number"],
+        "row_label": receipt["row_label"],
+        "row_identity_mode": receipt["row_identity_mode"],
+        "row_date_text": receipt["row_date_text"],
+        "link": receipt["link"],
+        "pre_revision_id": receipt["pre_revision_id"],
+        "post_revision_id": receipt["post_revision_id"],
+        "original_cell_snapshot_sha256": receipt["original_cell_snapshot_sha256"],
+        "post_cell_snapshot_sha256": receipt["post_cell_snapshot_sha256"],
+        "created_at": receipt["created_at"],
+    }
+    return json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def canonical_index_action_receipt_payload(receipt: dict[str, Any]) -> bytes:
+    """Build canonical JSON bytes binding an index Undo action transition receipt."""
+    canonical_obj = {
+        "schema_version": receipt["schema_version"],
+        "purpose": receipt["purpose"],
+        "entry_id": receipt["entry_id"],
+        "index_kind": receipt["index_kind"],
+        "index_file_id": receipt["index_file_id"],
+        "operation_id": receipt["operation_id"],
+        "destination_folder_id": receipt["destination_folder_id"],
+        "session_number": receipt["session_number"],
+        "action_status": receipt["action_status"],
+        "issued_at": receipt["issued_at"],
     }
     return json.dumps(canonical_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
@@ -732,6 +810,437 @@ def verify_entry_docx_undo_authorization(
     return comp_res
 
 
+def create_gdoc_undo_proof(
+    *,
+    index_file_id: str,
+    destination_folder_id: str,
+    operation_id: str,
+    session_number: int,
+    row_label: str,
+    link: str,
+    pre_revision_id: str,
+    original_cell_snapshot: list[str],
+    created_at: str,
+    row_identity_mode: str = "session",
+    row_date_text: str = "",
+    secret: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Create Stage 1 signed Google Docs pre-write snapshot proof bound to revisionId and cell content."""
+    key_bytes, err = _resolve_hmac_secret(secret)
+    if key_bytes is None:
+        log.warning("Cannot issue signed Google Docs snapshot proof: %s", err)
+        return None
+    req_strs = (index_file_id, destination_folder_id, operation_id, row_label, link, pre_revision_id, created_at)
+    if not all(_is_non_empty_str(v) for v in req_strs):
+        raise ValueError("All Google Docs Undo proof string fields must be non-empty.")
+    if not _is_positive_int(session_number):
+        raise ValueError("session_number must be a positive integer for Google Docs Undo proof.")
+    mode, norm_date = _normalize_docx_row_identity(row_identity_mode, row_date_text)
+    proof: dict[str, Any] = {
+        "schema_version": GDOC_UNDO_SCHEMA_VERSION,
+        "purpose": GDOC_UNDO_PURPOSE,
+        "index_kind": "google_doc",
+        "index_file_id": index_file_id,
+        "destination_folder_id": destination_folder_id,
+        "operation_id": operation_id,
+        "session_number": session_number,
+        "row_label": row_label,
+        "row_identity_mode": mode,
+        "row_date_text": norm_date,
+        "link": link,
+        "pre_revision_id": pre_revision_id,
+        "original_cell_snapshot_sha256": hash_cell_snapshot(original_cell_snapshot, label="original_cell_snapshot"),
+        "created_at": created_at,
+    }
+    proof["hmac"] = _compute_hmac_hex(key_bytes, canonical_gdoc_undo_payload(proof))
+    return proof
+
+
+def verify_gdoc_undo_proof_signature(
+    proof: object,
+    *,
+    expected_index_file_id: Optional[str] = None,
+    expected_destination_folder_id: Optional[str] = None,
+    expected_operation_id: Optional[str] = None,
+    expected_session_number: Optional[int] = None,
+    expected_row_label: Optional[str] = None,
+    expected_row_mode: Optional[str] = None,
+    expected_row_date: Optional[str] = None,
+    expected_link: Optional[str] = None,
+    expected_pre_revision_id: Optional[str] = None,
+    expected_original_cell_snapshot: object = None,
+    secret: Optional[str] = None,
+) -> OwnershipCheckResult:
+    """Verify Stage 1 signed Google Docs pre-write snapshot proof against secret and bindings."""
+    if not isinstance(proof, dict) or not _is_positive_int(proof.get("session_number")):
+        return OwnershipCheckResult(False, "Google Docs snapshot proof is missing a valid positive session_number.")
+    common = _verify_hmac_proof_common(
+        proof,
+        expected_schema_version=GDOC_UNDO_SCHEMA_VERSION,
+        expected_purpose=GDOC_UNDO_PURPOSE,
+        required_fields=(
+            "index_kind", "index_file_id", "destination_folder_id", "operation_id",
+            "row_label", "row_identity_mode", "link", "pre_revision_id",
+            "original_cell_snapshot_sha256", "created_at", "hmac",
+        ),
+        canonical_builder=canonical_gdoc_undo_payload,
+        secret=secret,
+        label="Google Docs snapshot proof",
+    )
+    if not common.ok or not common.proof:
+        return common
+    verified = common.proof
+    if verified.get("index_kind") != "google_doc":
+        return OwnershipCheckResult(False, "Google Docs snapshot proof has invalid index_kind.")
+    if expected_pre_revision_id is not None and verified.get("pre_revision_id") != expected_pre_revision_id:
+        return OwnershipCheckResult(False, "Google Docs snapshot proof pre_revision_id does not match entry.")
+    err = _check_docx_proof_bindings(
+        verified,
+        label="Google Docs snapshot proof",
+        expected_index_file_id=expected_index_file_id,
+        expected_destination_folder_id=expected_destination_folder_id,
+        expected_operation_id=expected_operation_id,
+        expected_session_number=expected_session_number,
+        expected_row_label=expected_row_label,
+        expected_row_mode=expected_row_mode,
+        expected_row_date=expected_row_date,
+        expected_link=expected_link,
+    )
+    if err is not None:
+        return err
+    if expected_original_cell_snapshot is not None:
+        try:
+            expected_hash = hash_cell_snapshot(expected_original_cell_snapshot, label="original_cell_snapshot")
+        except ValueError as exc:
+            return OwnershipCheckResult(False, f"Google Docs Undo entry has invalid original_cell_snapshot: {exc}")
+        if not hmac.compare_digest(expected_hash, verified["original_cell_snapshot_sha256"].lower()):
+            return OwnershipCheckResult(False, "original_cell_snapshot does not match signed Google Docs snapshot proof.")
+    return common
+
+
+def create_gdoc_completion_receipt(
+    *,
+    index_file_id: str,
+    destination_folder_id: str,
+    operation_id: str,
+    session_number: int,
+    row_label: str,
+    link: str,
+    pre_revision_id: str,
+    post_revision_id: str,
+    original_cell_snapshot: list[str],
+    post_cell_snapshot: list[str],
+    created_at: str,
+    row_identity_mode: str = "session",
+    row_date_text: str = "",
+    secret: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Create Stage 2 signed Google Docs completion receipt bound to read-back cell content."""
+    key_bytes, err = _resolve_hmac_secret(secret)
+    if key_bytes is None:
+        log.warning("Cannot issue signed Google Docs completion receipt: %s", err)
+        return None
+    req_strs = (
+        index_file_id, destination_folder_id, operation_id, row_label,
+        link, pre_revision_id, post_revision_id, created_at,
+    )
+    if not all(_is_non_empty_str(v) for v in req_strs):
+        raise ValueError("All Google Docs completion receipt string fields must be non-empty.")
+    if not _is_positive_int(session_number):
+        raise ValueError("session_number must be a positive integer for Google Docs completion receipt.")
+    mode, norm_date = _normalize_docx_row_identity(row_identity_mode, row_date_text)
+    receipt: dict[str, Any] = {
+        "schema_version": GDOC_COMPLETION_SCHEMA_VERSION,
+        "purpose": GDOC_COMPLETION_PURPOSE,
+        "index_kind": "google_doc",
+        "index_file_id": index_file_id,
+        "destination_folder_id": destination_folder_id,
+        "operation_id": operation_id,
+        "session_number": session_number,
+        "row_label": row_label,
+        "row_identity_mode": mode,
+        "row_date_text": norm_date,
+        "link": link,
+        "pre_revision_id": pre_revision_id,
+        "post_revision_id": post_revision_id,
+        "original_cell_snapshot_sha256": hash_cell_snapshot(original_cell_snapshot, label="original_cell_snapshot"),
+        "post_cell_snapshot_sha256": hash_cell_snapshot(post_cell_snapshot, label="post_cell_snapshot"),
+        "created_at": created_at,
+    }
+    receipt["hmac"] = _compute_hmac_hex(key_bytes, canonical_gdoc_completion_payload(receipt))
+    return receipt
+
+
+def verify_gdoc_completion_receipt_signature(
+    receipt: object,
+    *,
+    expected_index_file_id: Optional[str] = None,
+    expected_destination_folder_id: Optional[str] = None,
+    expected_operation_id: Optional[str] = None,
+    expected_session_number: Optional[int] = None,
+    expected_row_label: Optional[str] = None,
+    expected_row_mode: Optional[str] = None,
+    expected_row_date: Optional[str] = None,
+    expected_link: Optional[str] = None,
+    expected_pre_revision_id: Optional[str] = None,
+    expected_post_revision_id: Optional[str] = None,
+    expected_original_cell_snapshot: object = None,
+    expected_post_cell_snapshot: object = None,
+    secret: Optional[str] = None,
+) -> OwnershipCheckResult:
+    """Verify Stage 2 signed Google Docs completion receipt against secret and read-back state."""
+    if not isinstance(receipt, dict) or not _is_positive_int(receipt.get("session_number")):
+        return OwnershipCheckResult(False, "Google Docs completion receipt is missing a valid positive session_number.")
+    common = _verify_hmac_proof_common(
+        receipt,
+        expected_schema_version=GDOC_COMPLETION_SCHEMA_VERSION,
+        expected_purpose=GDOC_COMPLETION_PURPOSE,
+        required_fields=(
+            "index_kind", "index_file_id", "destination_folder_id", "operation_id",
+            "row_label", "row_identity_mode", "link", "pre_revision_id",
+            "post_revision_id", "original_cell_snapshot_sha256",
+            "post_cell_snapshot_sha256", "created_at", "hmac",
+        ),
+        canonical_builder=canonical_gdoc_completion_payload,
+        secret=secret,
+        label="Google Docs completion receipt",
+    )
+    if not common.ok or not common.proof:
+        return common
+    verified = common.proof
+    if verified.get("index_kind") != "google_doc":
+        return OwnershipCheckResult(False, "Google Docs completion receipt has invalid index_kind.")
+    if expected_pre_revision_id is not None and verified.get("pre_revision_id") != expected_pre_revision_id:
+        return OwnershipCheckResult(False, "Google Docs completion receipt pre_revision_id does not match entry.")
+    if expected_post_revision_id is not None and verified.get("post_revision_id") != expected_post_revision_id:
+        return OwnershipCheckResult(False, "Google Docs completion receipt post_revision_id does not match entry.")
+    err = _check_docx_proof_bindings(
+        verified,
+        label="Google Docs completion receipt",
+        expected_index_file_id=expected_index_file_id,
+        expected_destination_folder_id=expected_destination_folder_id,
+        expected_operation_id=expected_operation_id,
+        expected_session_number=expected_session_number,
+        expected_row_label=expected_row_label,
+        expected_row_mode=expected_row_mode,
+        expected_row_date=expected_row_date,
+        expected_link=expected_link,
+    )
+    if err is not None:
+        return err
+    for field_val, hash_key, lbl in (
+        (expected_original_cell_snapshot, "original_cell_snapshot_sha256", "original_cell_snapshot"),
+        (expected_post_cell_snapshot, "post_cell_snapshot_sha256", "post_cell_snapshot"),
+    ):
+        if field_val is not None:
+            try:
+                expected_hash = hash_cell_snapshot(field_val, label=lbl)
+            except ValueError as exc:
+                return OwnershipCheckResult(False, f"Google Docs Undo entry has invalid {lbl}: {exc}")
+            if not hmac.compare_digest(expected_hash, verified[hash_key].lower()):
+                return OwnershipCheckResult(False, f"{lbl} does not match signed Google Docs completion receipt.")
+    return common
+
+
+def resolve_entry_index_kind(entry: object) -> tuple[Optional[str], str]:
+    """Determine 'docx' or 'google_doc' strictly, rejecting mixed or invalid index fields."""
+    if not isinstance(entry, dict):
+        return None, "Undo entry is not a valid object."
+    has_gdoc_fields = any(
+        bool(entry.get(k))
+        for k in ("gdoc_undo_proof", "gdoc_completion_receipt", "original_cell_snapshot", "post_cell_snapshot", "gdoc_pre_revision_id", "gdoc_post_revision_id")
+    )
+    has_docx_fields = any(
+        bool(entry.get(k))
+        for k in ("docx_undo_proof", "docx_completion_receipt", "original_cell_xml", "post_cell_xml")
+    )
+    raw_kind = entry.get("index_kind")
+    if raw_kind is not None:
+        if raw_kind not in VALID_INDEX_KINDS:
+            return None, f"Unsupported index_kind {raw_kind!r}."
+        if raw_kind == "google_doc" and has_docx_fields:
+            return None, "Google Docs Undo entry cannot carry binary DOCX proof or XML fields."
+        if raw_kind == "docx" and has_gdoc_fields:
+            return None, "Binary DOCX Undo entry cannot carry Google Docs proof or snapshot fields."
+        return str(raw_kind), "OK"
+    if has_gdoc_fields and has_docx_fields:
+        return None, "Undo entry mixes binary DOCX and Google Docs snapshot fields."
+    if has_gdoc_fields:
+        return "google_doc", "OK"
+    return "docx", "OK"
+
+
+def verify_entry_gdoc_undo_proof(entry: object, *, secret: Optional[str] = None) -> OwnershipCheckResult:
+    """Verify Stage 1 signed Google Docs pre-write snapshot proof stored in an Undo entry."""
+    valid_entry, err = _validate_docx_entry_fields(entry)
+    if err is not None:
+        return err
+    assert valid_entry is not None
+    expected_mode = valid_entry.get("docx_row_mode")
+    expected_date = valid_entry.get("docx_row_date")
+    if expected_mode is None:
+        expected_mode, expected_date = "session", ""
+    return verify_gdoc_undo_proof_signature(
+        valid_entry.get("gdoc_undo_proof"),
+        expected_index_file_id=valid_entry["docx_id"],
+        expected_destination_folder_id=valid_entry["destination_folder_id"],
+        expected_operation_id=valid_entry["operation_id"],
+        expected_session_number=valid_entry["session"],
+        expected_row_label=valid_entry["docx_row_label"],
+        expected_row_mode=expected_mode,
+        expected_row_date=expected_date,
+        expected_link=valid_entry["link"],
+        expected_pre_revision_id=valid_entry.get("gdoc_pre_revision_id"),
+        expected_original_cell_snapshot=valid_entry.get("original_cell_snapshot"),
+        secret=secret,
+    )
+
+
+def verify_entry_gdoc_completion_receipt(entry: object, *, secret: Optional[str] = None) -> OwnershipCheckResult:
+    """Verify Stage 2 signed Google Docs post-write completion receipt stored in an Undo entry."""
+    valid_entry, err = _validate_docx_entry_fields(entry)
+    if err is not None:
+        return err
+    assert valid_entry is not None
+    if not valid_entry.get("post_cell_snapshot"):
+        return OwnershipCheckResult(False, "Google Docs Undo entry is missing post_cell_snapshot completion state.")
+    expected_mode = valid_entry.get("docx_row_mode")
+    expected_date = valid_entry.get("docx_row_date")
+    if expected_mode is None:
+        expected_mode, expected_date = "session", ""
+    return verify_gdoc_completion_receipt_signature(
+        valid_entry.get("gdoc_completion_receipt"),
+        expected_index_file_id=valid_entry["docx_id"],
+        expected_destination_folder_id=valid_entry["destination_folder_id"],
+        expected_operation_id=valid_entry["operation_id"],
+        expected_session_number=valid_entry["session"],
+        expected_row_label=valid_entry["docx_row_label"],
+        expected_row_mode=expected_mode,
+        expected_row_date=expected_date,
+        expected_link=valid_entry["link"],
+        expected_pre_revision_id=valid_entry.get("gdoc_pre_revision_id"),
+        expected_post_revision_id=valid_entry.get("gdoc_post_revision_id"),
+        expected_original_cell_snapshot=valid_entry.get("original_cell_snapshot"),
+        expected_post_cell_snapshot=valid_entry.get("post_cell_snapshot"),
+        secret=secret,
+    )
+
+
+def verify_entry_gdoc_undo_authorization(entry: object, *, secret: Optional[str] = None) -> OwnershipCheckResult:
+    """Require BOTH Stage 1 snapshot proof and Stage 2 completion receipt before Google Docs Undo."""
+    snap_res = verify_entry_gdoc_undo_proof(entry, secret=secret)
+    if not snap_res.ok or not snap_res.proof:
+        return snap_res
+    comp_res = verify_entry_gdoc_completion_receipt(entry, secret=secret)
+    if not comp_res.ok or not comp_res.proof:
+        return comp_res
+    if snap_res.proof["original_cell_snapshot_sha256"] != comp_res.proof["original_cell_snapshot_sha256"]:
+        return OwnershipCheckResult(False, "Google Docs snapshot proof and completion receipt disagree on cell content.")
+    if snap_res.proof["pre_revision_id"] != comp_res.proof["pre_revision_id"]:
+        return OwnershipCheckResult(False, "Google Docs snapshot proof and completion receipt disagree on pre_revision_id.")
+    if (
+        snap_res.proof["row_identity_mode"] != comp_res.proof["row_identity_mode"]
+        or snap_res.proof["row_date_text"] != comp_res.proof["row_date_text"]
+    ):
+        return OwnershipCheckResult(False, "Google Docs snapshot proof and completion receipt disagree on row identity.")
+    return comp_res
+
+
+def verify_entry_index_undo_authorization(entry: object, *, secret: Optional[str] = None) -> OwnershipCheckResult:
+    """Verify two-stage index Undo authorization for either binary DOCX or native Google Docs."""
+    kind, kind_err = resolve_entry_index_kind(entry)
+    if kind is None:
+        return OwnershipCheckResult(False, kind_err)
+    if kind == "google_doc":
+        return verify_entry_gdoc_undo_authorization(entry, secret=secret)
+    return verify_entry_docx_undo_authorization(entry, secret=secret)
+
+
+def create_index_action_receipt(
+    *,
+    entry: dict[str, Any],
+    action_status: str,
+    issued_at: str,
+    secret: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Create a signed receipt binding an index Undo action transition."""
+    if action_status not in VALID_INDEX_ACTION_STATUSES:
+        raise ValueError(f"Unsupported index action status: {action_status!r}")
+    auth = verify_entry_index_undo_authorization(entry, secret=secret)
+    if not auth.ok:
+        return None
+    kind, _ = resolve_entry_index_kind(entry)
+    key_bytes, err = _resolve_hmac_secret(secret)
+    if key_bytes is None or kind is None:
+        return None
+    entry_id = entry.get("id")
+    index_id = entry.get("docx_id")
+    operation_id = entry.get("operation_id")
+    dest_folder_id = entry.get("destination_folder_id")
+    session_num = entry.get("session")
+    if not all(_is_non_empty_str(v) for v in (entry_id, index_id, operation_id, dest_folder_id, issued_at)) or not _is_positive_int(session_num):
+        raise ValueError("Missing required entry fields for index action receipt.")
+    receipt: dict[str, Any] = {
+        "schema_version": INDEX_ACTION_RECEIPT_SCHEMA_VERSION,
+        "purpose": INDEX_ACTION_RECEIPT_PURPOSE,
+        "entry_id": entry_id,
+        "index_kind": kind,
+        "index_file_id": index_id,
+        "operation_id": operation_id,
+        "destination_folder_id": dest_folder_id,
+        "session_number": session_num,
+        "action_status": action_status,
+        "issued_at": issued_at,
+    }
+    receipt["hmac"] = _compute_hmac_hex(key_bytes, canonical_index_action_receipt_payload(receipt))
+    return receipt
+
+
+def verify_entry_index_action_receipt(entry: object, *, secret: Optional[str] = None) -> OwnershipCheckResult:
+    """Verify Stage 1/2 authorization plus signed index_action_receipt on an Undo entry."""
+    auth = verify_entry_index_undo_authorization(entry, secret=secret)
+    if not auth.ok:
+        return auth
+    assert isinstance(entry, dict)
+    kind, kind_err = resolve_entry_index_kind(entry)
+    if kind is None:
+        return OwnershipCheckResult(False, kind_err)
+    action_status = entry.get("index_action_status")
+    if action_status not in VALID_INDEX_ACTION_STATUSES:
+        return OwnershipCheckResult(False, f"Unrecognized or missing index_action_status: {action_status!r}.")
+    if not _is_non_empty_str(entry.get("id")):
+        return OwnershipCheckResult(False, "Undo entry has no id for index action receipt binding.")
+    common = _verify_hmac_proof_common(
+        entry.get("index_action_receipt"),
+        expected_schema_version=INDEX_ACTION_RECEIPT_SCHEMA_VERSION,
+        expected_purpose=INDEX_ACTION_RECEIPT_PURPOSE,
+        required_fields=(
+            "entry_id", "index_kind", "index_file_id", "operation_id",
+            "destination_folder_id", "action_status", "issued_at", "hmac",
+        ),
+        canonical_builder=canonical_index_action_receipt_payload,
+        secret=secret,
+        label="Index action receipt",
+    )
+    if not common.ok or not common.proof:
+        return common
+    v = common.proof
+    if not _is_positive_int(v.get("session_number")) or v.get("session_number") != entry.get("session"):
+        return OwnershipCheckResult(False, "Index action receipt session_number does not match Undo entry.")
+    checks = (
+        (v["entry_id"] == entry.get("id"), "Index action receipt entry_id does not match Undo entry."),
+        (v["index_kind"] == kind, "Index action receipt index_kind does not match Undo entry."),
+        (v["index_file_id"] == entry.get("docx_id"), "Index action receipt index_file_id does not match Undo entry."),
+        (v["operation_id"] == entry.get("operation_id"), "Index action receipt operation_id does not match Undo entry."),
+        (v["destination_folder_id"] == entry.get("destination_folder_id"), "Index action receipt destination_folder_id does not match entry."),
+        (v["action_status"] == action_status, "Index action receipt status does not match claimed status."),
+    )
+    for matches, msg in checks:
+        if not matches:
+            return OwnershipCheckResult(False, msg)
+    return common
+
+
 def create_backup_manifest(
     *,
     state_sha256: str,
@@ -1031,23 +1540,27 @@ def verify_drive_metadata_matches_proof(metadata: object, proof: dict[str, Any])
     return OwnershipCheckResult(True, "Live Drive metadata matches signed ownership proof.", proof=proof)
 
 
-def verify_live_docx_metadata(
+def verify_live_index_metadata(
     metadata: object,
     *,
     expected_index_file_id: str,
     expected_folder_id: str,
+    expected_mime_type: Optional[str] = None,
 ) -> OwnershipCheckResult:
-    """Verify live Drive metadata for the configured DOCX index file."""
+    """Verify live Drive metadata for the configured binary DOCX or native Google Docs index file."""
     if not isinstance(metadata, dict) or not metadata.get("id"):
-        return OwnershipCheckResult(False, "Drive returned empty or malformed DOCX metadata.")
+        return OwnershipCheckResult(False, "Drive returned empty or malformed index metadata.")
     if metadata.get("id") != expected_index_file_id:
-        return OwnershipCheckResult(False, "Drive DOCX ID does not match configured index_file_id.")
+        return OwnershipCheckResult(False, "Drive index ID does not match configured index_file_id.")
     if metadata.get("trashed"):
         return OwnershipCheckResult(False, f"Configured index file {expected_index_file_id} is in the Drive Bin.")
-    if metadata.get("mimeType") != DOCX_MIME:
+    mime = metadata.get("mimeType")
+    allowed = (expected_mime_type,) if expected_mime_type else tuple(SUPPORTED_INDEX_MIMES)
+    if mime not in allowed:
+        expected_desc = expected_mime_type or "binary DOCX or native Google Docs"
         return OwnershipCheckResult(
             False,
-            f"Unsupported recording-index MIME type {metadata.get('mimeType')!r}; expected binary DOCX.",
+            f"Unsupported recording-index MIME type {mime!r}; expected {expected_desc}.",
         )
     parents = metadata.get("parents")
     if not isinstance(parents, list) or expected_folder_id not in parents:
@@ -1055,7 +1568,110 @@ def verify_live_docx_metadata(
             False,
             f"Configured index file {expected_index_file_id} is not inside configured folder {expected_folder_id!r}.",
         )
-    return OwnershipCheckResult(True, "Live DOCX metadata matches configured Grade/Part index.")
+    return OwnershipCheckResult(True, "Live index metadata matches configured Grade/Part index.")
+
+
+def verify_live_docx_metadata(
+    metadata: object,
+    *,
+    expected_index_file_id: str,
+    expected_folder_id: str,
+) -> OwnershipCheckResult:
+    """Verify live Drive metadata specifically expecting a binary DOCX index file."""
+    return verify_live_index_metadata(
+        metadata,
+        expected_index_file_id=expected_index_file_id,
+        expected_folder_id=expected_folder_id,
+        expected_mime_type=DOCX_MIME,
+    )
+
+
+def _resolve_folder_for_entry(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
+    folder_key = entry.get("folder_key")
+    if folder_key not in config.FOLDERS:
+        grade_raw = str(entry.get("grade", "")).upper().strip()
+        folder_key = next(
+            (key for key, value in config.FOLDERS.items() if str(value.get("code", "")).upper() == grade_raw),
+            None,
+        )
+    if folder_key not in config.FOLDERS:
+        return None
+    folder = dict(config.FOLDERS[folder_key])
+    if entry.get("destination_folder_id"):
+        folder["id"] = entry["destination_folder_id"]
+    return folder
+
+
+def _verify_and_revert_gdoc_index(
+    entry: dict[str, Any],
+    proof: dict[str, Any],
+    *,
+    docs: Any,
+    before_mutation: Optional[Callable[[], None]],
+) -> DocxRevertResult:
+    from docx_updater import _resolve_docs_client
+    from gdocs_updater import check_gdoc_cell_state_for_undo, revert_google_doc_in_drive
+
+    index_id = proof["index_file_id"]
+    dest_folder_id = proof["destination_folder_id"]
+    docs_client = _resolve_docs_client(docs, dest_folder_id, folder=_resolve_folder_for_entry(entry))
+    if entry.get("index_action_status") == "reverted":
+        state, _, _ = check_gdoc_cell_state_for_undo(
+            docs_client, index_id, proof["link"], entry["original_cell_snapshot"], entry["post_cell_snapshot"],
+            expected_session_num=proof["session_number"], expected_row_label=proof["row_label"],
+            expected_row_mode=proof["row_identity_mode"], expected_row_date=proof["row_date_text"],
+        )
+        if state == "already_reverted":
+            return DocxRevertResult(
+                outcome=DocxRevertOutcome.NOT_FOUND_IN_DOCX, ok=True,
+                message="Google Doc: prior revert confirmed — link already removed.",
+            )
+        return DocxRevertResult(
+            outcome=DocxRevertOutcome.CELL_MODIFIED, ok=False,
+            message="Target Google Doc cell does not match reconciled original state.",
+        )
+
+    pre_state, _, _ = check_gdoc_cell_state_for_undo(
+        docs_client, index_id, proof["link"], entry["original_cell_snapshot"], entry["post_cell_snapshot"],
+        expected_session_num=proof["session_number"], expected_row_label=proof["row_label"],
+        expected_row_mode=proof["row_identity_mode"], expected_row_date=proof["row_date_text"],
+    )
+    if pre_state == "cell_modified":
+        return DocxRevertResult(
+            outcome=DocxRevertOutcome.CELL_MODIFIED, ok=False,
+            message="Target Google Doc cell or row identity changed after upload; refusing to overwrite later edits.",
+            detail=f"Row {proof['row_label']} no longer matches signed post-upload state.",
+        )
+    if pre_state == "already_reverted":
+        return DocxRevertResult(
+            outcome=DocxRevertOutcome.NOT_FOUND_IN_DOCX, ok=True,
+            message="Google Doc: the link was already gone — nothing to remove.",
+        )
+    if before_mutation is not None:
+        before_mutation()
+    res = revert_google_doc_in_drive(
+        docs_client,
+        index_id,
+        proof["link"],
+        entry["original_cell_snapshot"],
+        expected_session_num=proof["session_number"],
+        expected_row_label=proof["row_label"],
+        expected_post_cell_snapshot=entry["post_cell_snapshot"],
+        expected_row_mode=proof["row_identity_mode"],
+        expected_row_date=proof["row_date_text"],
+    )
+    if res == "cell_modified":
+        return DocxRevertResult(
+            outcome=DocxRevertOutcome.CELL_MODIFIED, ok=False,
+            message="Target Google Doc cell was modified after upload; refusing to overwrite subsequent edits.",
+            detail=f"Row {proof['row_label']} no longer matches signed post-upload cell state.",
+        )
+    if res == "reverted":
+        return DocxRevertResult(outcome=DocxRevertOutcome.REVERTED, ok=True, message="Google Doc link removed.")
+    return DocxRevertResult(
+        outcome=DocxRevertOutcome.NOT_FOUND_IN_DOCX, ok=True,
+        message="Google Doc: the link was already gone — nothing to remove.",
+    )
 
 
 def verify_and_revert_docx_in_drive(
@@ -1063,14 +1679,22 @@ def verify_and_revert_docx_in_drive(
     entry: dict[str, Any],
     *,
     secret: Optional[str] = None,
+    docs: Any = None,
+    before_mutation: Optional[Callable[[], None]] = None,
 ) -> DocxRevertResult:
-    """Verify two-stage DOCX proofs, configured Grade/Part index, live metadata, and unaltered post-image before reverting."""
-    sig_check = verify_entry_docx_undo_authorization(entry, secret=secret)
+    """Verify two-stage proofs, configured Grade/Part index, live metadata, and post-image before reverting."""
+    kind, kind_err = resolve_entry_index_kind(entry)
+    if kind is None:
+        return DocxRevertResult(
+            outcome=DocxRevertOutcome.VERIFICATION_FAILED, ok=False,
+            message="Index Undo metadata consistency check failed; document was not touched.", detail=kind_err,
+        )
+    sig_check = verify_entry_index_undo_authorization(entry, secret=secret)
     if not sig_check.ok or not sig_check.proof:
         return DocxRevertResult(
             outcome=DocxRevertOutcome.VERIFICATION_FAILED,
             ok=False,
-            message="DOCX Undo cryptographic verification failed; Drive document was not touched.",
+            message="Index Undo cryptographic verification failed; Drive document was not touched.",
             detail=sig_check.reason,
         )
     proof = sig_check.proof
@@ -1080,7 +1704,7 @@ def verify_and_revert_docx_in_drive(
         return DocxRevertResult(
             outcome=DocxRevertOutcome.VERIFICATION_FAILED,
             ok=False,
-            message="DOCX Undo configured Grade/Part verification failed; Drive document was not touched.",
+            message="Index Undo configured Grade/Part verification failed; Drive document was not touched.",
             detail=cfg_check.reason,
         )
 
@@ -1095,22 +1719,37 @@ def verify_and_revert_docx_in_drive(
         )
         return DocxRevertResult(outcome=outcome, ok=False, message=fetch_err.message, detail=fetch_err.detail)
 
-    meta_check = verify_live_docx_metadata(
+    expected_mime = GOOGLE_DOC_MIME if kind == "google_doc" else DOCX_MIME
+    meta_check = verify_live_index_metadata(
         metadata,
         expected_index_file_id=index_id,
         expected_folder_id=dest_folder_id,
+        expected_mime_type=expected_mime,
     )
     if not meta_check.ok:
         return DocxRevertResult(
             outcome=DocxRevertOutcome.VERIFICATION_FAILED,
             ok=False,
-            message="Live Drive DOCX metadata verification failed; document was not touched.",
+            message="Live Drive index metadata verification failed; document was not touched.",
             detail=meta_check.reason,
         )
+
+    if kind == "google_doc":
+        try:
+            return _verify_and_revert_gdoc_index(entry, proof, docs=docs, before_mutation=before_mutation)
+        except Exception as exc:
+            return DocxRevertResult(
+                outcome=DocxRevertOutcome.REVERT_ERROR,
+                ok=False,
+                message=f"Google Docs revert failed: {exc}",
+                detail=str(exc),
+            )
 
     try:
         from docx_updater import revert_docx_in_drive
 
+        if before_mutation is not None:
+            before_mutation()
         res = revert_docx_in_drive(
             drive,
             index_id,

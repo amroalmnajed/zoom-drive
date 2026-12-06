@@ -105,6 +105,13 @@ def get_drive_service(folder: Optional[dict] = None):
     http = AuthorizedHttp(creds, httplib2.Http())
     return build("drive", "v3", http=http, cache_discovery=False)
 
+
+def get_docs_service(folder: Optional[dict] = None):
+    """Build a native Google Docs API v1 client reusing the existing Drive credentials."""
+    creds = _load_google_credentials(folder)
+    http = AuthorizedHttp(creds, httplib2.Http())
+    return build("docs", "v1", http=http, cache_discovery=False)
+
 def preflight_check_folders(drive) -> None:
     """Check only explicit Grade/Part folders; never infer Grade roots from legacy IDs."""
     for grade, parts in config.PART_ROUTING.items():

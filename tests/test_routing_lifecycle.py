@@ -340,7 +340,7 @@ class TestUploadLifecycle(unittest.TestCase):
         self.assertFalse(first)
         self.assertEqual(self.state.get_destination("REC1", "G10:P1")["drive_file_id"], "NEW")
 
-        def index_retry(_drive, _folder_id, _rec, _link, _session, index_file_id=None, before_write=None):
+        def index_retry(_drive, _folder_id, _rec, _link, _session, index_file_id=None, before_write=None, **_kwargs):
             before_write({
                 "file_id": index_file_id,
                 "file_name": "G10_Part1.docx",

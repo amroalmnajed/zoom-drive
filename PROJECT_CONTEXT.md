@@ -1,22 +1,23 @@
 # Project Context
 
 ## Project Overview & Tech Stack
-**Purpose**: An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams the approved videos directly to Google Drive (bypassing local disk storage), and updates specific `.docx` tracking files with the uploaded video links.
+**Purpose**: An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams the approved videos directly to Google Drive (bypassing local disk storage), and updates configured index files (native Google Docs or binary `.docx`) with the uploaded video links.
 
 **Tech Stack**:
 - **Language**: Python 3.9+
-- **Core Frameworks**: `google-api-python-client` (Drive API), `python-docx` (Word document manipulation), `requests` (streaming transfers).
+- **Core Frameworks**: `google-api-python-client` (Drive and Google Docs APIs), `python-docx` (binary DOCX indexes), `requests` (streaming transfers).
 - **Environment**: Deployed continuously on Railway (via GitHub), communicating primarily over external APIs.
 
 ## Directory & Component Map
 - `bot_runtime.py` (Entry Point): Bot runtime, command dispatch, and CLI entrypoint. Orchestrates persistent bot loop and one-shot mode.
 - `standard_upload.py`: Standard Zoom recording approval/upload workflow (fetch, approve, stream, update docs).
 - `multi_upload.py`: Multi-folder recording selection/upload workflow (interactive Telegram inline buttons).
-- `undo_admin.py`: Undo operations (revert DOCX links, trash Drive videos) and state administration (status, stats, reset, backup, restore).
+- `undo_admin.py`: Undo operations (revert index links, trash Drive videos) and state administration (status, stats, reset, backup, restore).
 - `config.py`: Centralizes environment variables, tuning parameters, and Google Drive folder configurations (`FOLDERS`).
 - `zoom_api.py`: Handles Zoom Server-to-Server (S2S) OAuth and retrieves recording metadata/download URLs.
 - `drive_api.py`: Manages Google Drive OAuth and performs the core chunked Resumable Upload (streaming directly from Zoom to Google Drive).
-- `docx_updater.py`: Locates `.docx` files in Drive folders, reads tables, matches the `Session #` column, inserts an external hyperlink to the new video, and re-uploads the modified document.
+- `docx_updater.py`: Binary `.docx` recording-index updater and shared index dispatch entry point.
+- `gdocs_updater.py`: Native Google Docs recording-index updater.
 - `telegram_bot.py`: Implements Telegram long-polling and interactive inline keyboards for manual user categorization/approval.
 - `state.py`: Manages local persistence (`processed.json`) to prevent duplicate processing.
 - `models.py`: Data structures (`Recording`, `ApprovalRequest`).
@@ -27,7 +28,7 @@
 2. **Filter**: Skips recordings already marked in `processed.json` (managed by `state.py`).
 3. **Approve**: Sends interactive messages to Telegram (`telegram_bot.py`). Waits for user decision.
 4. **Stream**: If approved, `drive_api.py` requests a video stream from Zoom and `PUT`s it directly to Google Drive in chunks (16MB default).
-5. **Update Tracking**: On successful upload, `docx_updater.py` modifies the `.docx` file in the target Drive folder, matching the `Session #` row and injecting the `Link`.
+5. **Update Tracking**: On successful upload, the configured index file (native Google Doc or binary `.docx`) is updated, matching the `Session #` or Date row and injecting the `Link`.
 
 ## Development Conventions
 - **No Local Storage**: Do not buffer full videos to disk. Use chunked streaming (`ZoomStreamMedia` / `requests`).
