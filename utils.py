@@ -57,7 +57,7 @@ class SingleInstanceError(RuntimeError):
 
 def _acquire_os_lock(fd: int) -> None:
     if os.name == "nt":
-        import msvcrt
+        import msvcrt  # pylint: disable=import-error
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
     else:
         import fcntl  # pylint: disable=import-error
@@ -66,7 +66,7 @@ def _acquire_os_lock(fd: int) -> None:
 
 def _release_os_lock(fd: int) -> None:
     if os.name == "nt":
-        import msvcrt
+        import msvcrt  # pylint: disable=import-error
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
