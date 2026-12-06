@@ -14,6 +14,8 @@ from undo_ownership import (
     DRIVE_FILE_METADATA_FIELDS,
     create_docx_completion_receipt,
     create_docx_undo_proof,
+    create_gdoc_completion_receipt,
+    create_gdoc_undo_proof,
     verify_drive_metadata_matches_proof,
     verify_ownership_proof_signature,
 )
@@ -92,8 +94,9 @@ def _revalidate_prior_terminal_state(
     session_num: int,
     filename: str,
     prior: dict,
+    docs: Any = None,
 ) -> tuple[bool, Optional[dict[str, Any]], int]:
-    """Never trust prior 'verified' without live video + ownership + configured DOCX checks."""
+    """Never trust prior 'verified' without live video + ownership + configured index checks."""
     status = prior.get("status")
     drive_id = prior.get("drive_file_id")
     if status == "verified" and (not isinstance(drive_id, str) or not drive_id.strip()):
@@ -122,6 +125,8 @@ def _revalidate_prior_terminal_state(
         effective_session,
         link,
         when,
+        docs=docs,
+        folder=folder,
     )
     if idx_ok:
         return True, {
@@ -140,10 +145,175 @@ def _revalidate_prior_terminal_state(
     }, effective_session
 
 
+def _build_stage1_index_fields(
+    snapshot: dict,
+    *,
+    destination: dict,
+    operation_id: str,
+    session_num: int,
+    link: str,
+) -> dict[str, Any]:
+    """Build Stage 1 pre-write index snapshot fields and proof for Google Docs or DOCX."""
+    snap_session = snapshot.get("session_number", session_num)
+    snap_row_label = snapshot.get("row_label") or f"session {snap_session}"
+    snap_row_mode = snapshot.get("row_identity_mode") or "session"
+    snap_row_date = snapshot.get("row_date_text") or ""
+    snap_kind = snapshot.get("index_kind") or (
+        "google_doc" if snapshot.get("original_cell_snapshot") else "docx"
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fields: dict[str, Any] = {
+        "index_kind": snap_kind,
+        "docx_id": snapshot["file_id"],
+        "docx_name": snapshot["file_name"],
+        "docx_row_label": snap_row_label,
+        "docx_row_mode": snap_row_mode,
+        "docx_row_date": snap_row_date,
+    }
+    if snap_kind == "google_doc":
+        pre_rev = snapshot.get("pre_revision_id", "")
+        orig_snap = snapshot.get("original_cell_snapshot") or []
+        fields["gdoc_pre_revision_id"] = pre_rev
+        fields["original_cell_snapshot"] = orig_snap
+        fields["gdoc_undo_proof"] = create_gdoc_undo_proof(
+            index_file_id=snapshot["file_id"],
+            destination_folder_id=destination["folder_id"],
+            operation_id=operation_id,
+            session_number=snap_session,
+            row_label=snap_row_label,
+            row_identity_mode=snap_row_mode,
+            row_date_text=snap_row_date,
+            link=link,
+            pre_revision_id=pre_rev,
+            original_cell_snapshot=orig_snap,
+            created_at=now_iso,
+        )
+        return fields
+    orig_xml = snapshot["original_cell_xml"]
+    fields["original_cell_xml"] = orig_xml
+    fields["docx_undo_proof"] = create_docx_undo_proof(
+        index_file_id=snapshot["file_id"],
+        destination_folder_id=destination["folder_id"],
+        operation_id=operation_id,
+        session_number=snap_session,
+        row_label=snap_row_label,
+        row_identity_mode=snap_row_mode,
+        row_date_text=snap_row_date,
+        link=link,
+        original_cell_xml=orig_xml,
+        created_at=now_iso,
+    )
+    return fields
+
+
+def _finalize_index_proof_fields(
+    *,
+    stored_index: dict,
+    index_info: dict,
+    destination: dict,
+    operation_id: str,
+    session_num: int,
+    link: str,
+) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+    """Resolve verified Stage 1+2 index proofs for state_store and undo_store."""
+    index_kind = (
+        index_info.get("index_kind")
+        or stored_index.get("index_kind")
+        or ("google_doc" if (stored_index.get("original_cell_snapshot") or index_info.get("original_cell_snapshot")) else "docx")
+    )
+    docx_id = stored_index.get("docx_id") or index_info.get("file_id")
+    docx_name = stored_index.get("docx_name") or index_info.get("file_name")
+    row_label = index_info.get("row_label") or stored_index.get("docx_row_label") or ""
+    row_mode = index_info.get("docx_row_mode") or stored_index.get("docx_row_mode") or "session"
+    row_date = (
+        index_info.get("docx_row_date") if "docx_row_date" in index_info else stored_index.get("docx_row_date", "")
+    ) or ""
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    if index_kind == "google_doc":
+        orig_snap = stored_index.get("original_cell_snapshot") or index_info.get("original_cell_snapshot", [])
+        post_snap = index_info.get("post_cell_snapshot") or []
+        pre_rev = stored_index.get("gdoc_pre_revision_id") or index_info.get("pre_revision_id") or ""
+        post_rev = index_info.get("post_revision_id") or ""
+        updated = bool(orig_snap and docx_id and pre_rev)
+        proof = stored_index.get("gdoc_undo_proof")
+        receipt = None
+        if updated:
+            if proof is None and index_info.get("status") == "updated":
+                proof = index_info.get("gdoc_undo_proof") or (
+                    create_gdoc_undo_proof(
+                        index_file_id=docx_id, destination_folder_id=destination["folder_id"],
+                        operation_id=operation_id, session_number=session_num,
+                        row_label=row_label, row_identity_mode=row_mode, row_date_text=row_date,
+                        link=link, pre_revision_id=pre_rev, original_cell_snapshot=orig_snap, created_at=now_iso,
+                    ) if row_label else None
+                )
+            if proof is not None and row_label and post_snap and post_rev:
+                receipt = create_gdoc_completion_receipt(
+                    index_file_id=docx_id, destination_folder_id=destination["folder_id"],
+                    operation_id=operation_id, session_number=session_num,
+                    row_label=row_label, row_identity_mode=row_mode, row_date_text=row_date,
+                    link=link, pre_revision_id=pre_rev, post_revision_id=post_rev,
+                    original_cell_snapshot=orig_snap, post_cell_snapshot=post_snap, created_at=now_iso,
+                )
+        extra = {
+            "index_kind": "google_doc",
+            "docx_id": docx_id,
+            "docx_name": docx_name,
+            "docx_row_label": row_label if updated else None,
+            "docx_row_mode": row_mode if updated else None,
+            "docx_row_date": row_date if updated else None,
+            "gdoc_pre_revision_id": pre_rev if updated else None,
+            "gdoc_post_revision_id": post_rev if updated else None,
+            "original_cell_snapshot": orig_snap if updated else [],
+            "post_cell_snapshot": post_snap if updated else [],
+            "gdoc_undo_proof": proof if updated else None,
+            "gdoc_completion_receipt": receipt if updated else None,
+        }
+        return updated, extra, (extra if updated else {})
+
+    orig_xml = stored_index.get("original_cell_xml") or index_info.get("original_cell_xml", [])
+    post_xml = index_info.get("post_cell_xml") or []
+    updated = bool(orig_xml and docx_id)
+    proof = stored_index.get("docx_undo_proof")
+    receipt = None
+    if updated:
+        if proof is None and index_info.get("status") == "updated":
+            proof = index_info.get("docx_undo_proof") or (
+                create_docx_undo_proof(
+                    index_file_id=docx_id, destination_folder_id=destination["folder_id"],
+                    operation_id=operation_id, session_number=session_num,
+                    row_label=row_label, row_identity_mode=row_mode, row_date_text=row_date,
+                    link=link, original_cell_xml=orig_xml, created_at=now_iso,
+                ) if row_label else None
+            )
+        if proof is not None and row_label and post_xml:
+            receipt = create_docx_completion_receipt(
+                index_file_id=docx_id, destination_folder_id=destination["folder_id"],
+                operation_id=operation_id, session_number=session_num,
+                row_label=row_label, row_identity_mode=row_mode, row_date_text=row_date,
+                link=link, original_cell_xml=orig_xml, post_cell_xml=post_xml, created_at=now_iso,
+            )
+    state_part = {
+        "index_kind": "docx",
+        "docx_id": docx_id,
+        "docx_name": docx_name,
+        "docx_row_label": row_label if updated else None,
+        "docx_row_mode": row_mode if updated else None,
+        "docx_row_date": row_date if updated else None,
+        "original_cell_xml": orig_xml,
+        "post_cell_xml": post_xml if updated else [],
+        "docx_undo_proof": proof if updated else None,
+        "docx_completion_receipt": receipt if updated else None,
+    }
+    undo_part = dict(state_part) if updated else {}
+    return updated, state_part, undo_part
+
+
 def complete_destination(
     *, bot, drive, zoom, rec, grade_folder: dict, folder: dict, destination: dict,
     session_num: int, filename: str, state_store: StateStore, undo: UndoStore,
-    shutdown_requested: bool = False,
+    shutdown_requested: bool = False, docs: Any = None,
 ) -> bool:
     """Upload once, then retry index-only until both live video and index are independently verified."""
     dest_key = destination["destination_key"]
@@ -165,6 +335,7 @@ def complete_destination(
                 session_num=session_num,
                 filename=filename,
                 prior=prior,
+                docs=docs,
             )
             if fully_verified and reval_info is not None:
                 if prior_status != "verified":
@@ -279,21 +450,12 @@ def complete_destination(
         )
 
         def _save_index_snapshot(snapshot: dict) -> None:
-            snap_session = snapshot.get("session_number", session_num)
-            snap_row_label = snapshot.get("row_label") or f"session {snap_session}"
-            snap_row_mode = snapshot.get("row_identity_mode") or "session"
-            snap_row_date = snapshot.get("row_date_text") or ""
-            docx_proof = create_docx_undo_proof(
-                index_file_id=snapshot["file_id"],
-                destination_folder_id=destination["folder_id"],
+            snap_fields = _build_stage1_index_fields(
+                snapshot,
+                destination=destination,
                 operation_id=operation_id,
-                session_number=snap_session,
-                row_label=snap_row_label,
-                row_identity_mode=snap_row_mode,
-                row_date_text=snap_row_date,
+                session_num=session_num,
                 link=link,
-                original_cell_xml=snapshot["original_cell_xml"],
-                created_at=datetime.now(timezone.utc).isoformat(),
             )
             state_store.mark_destination(
                 rec.key, dest_key, "index_pending",
@@ -304,19 +466,18 @@ def complete_destination(
                 session_number=session_num, drive_file_id=drive_id,
                 web_view_link=link, video_owned=video_owned,
                 operation_id=operation_id, ownership_proof=ownership_proof,
-                docx_id=snapshot["file_id"],
-                docx_name=snapshot["file_name"],
-                docx_row_label=snap_row_label,
-                docx_row_mode=snap_row_mode,
-                docx_row_date=snap_row_date,
-                original_cell_xml=snapshot["original_cell_xml"],
-                docx_undo_proof=docx_proof,
+                **snap_fields,
             )
 
+        update_kwargs: dict[str, Any] = {
+            "index_file_id": destination["index_file_id"],
+            "before_write": _save_index_snapshot,
+            "folder": folder,
+        }
+        if docs is not None:
+            update_kwargs["docs"] = docs
         index_info = update_docx_in_drive(
-            drive, destination["folder_id"], rec, link, session_num,
-            index_file_id=destination["index_file_id"],
-            before_write=_save_index_snapshot,
+            drive, destination["folder_id"], rec, link, session_num, **update_kwargs,
         )
         if index_info.get("status") not in {"updated", "already_linked"}:
             raise UploadLifecycleError(
@@ -325,54 +486,6 @@ def complete_destination(
             )
 
         stored_index = state_store.get_destination(rec.key, dest_key) or {}
-        index_snapshot = stored_index.get("original_cell_xml") or index_info.get("original_cell_xml", [])
-        docx_id = stored_index.get("docx_id") or index_info.get("file_id")
-        docx_name = stored_index.get("docx_name") or index_info.get("file_name")
-        docx_row_label = index_info.get("row_label") or stored_index.get("docx_row_label") or ""
-        docx_row_mode = index_info.get("docx_row_mode") or stored_index.get("docx_row_mode") or "session"
-        docx_row_date = (
-            index_info.get("docx_row_date")
-            if "docx_row_date" in index_info
-            else stored_index.get("docx_row_date", "")
-        ) or ""
-        post_cell_xml = index_info.get("post_cell_xml") or []
-        docx_updated = bool(index_snapshot and docx_id)
-
-        # Stage 1 (pre-write snapshot) & Stage 2 (post-write completion receipt):
-        docx_undo_proof = None
-        docx_completion_receipt = None
-        if docx_updated:
-            docx_undo_proof = stored_index.get("docx_undo_proof")
-            if docx_undo_proof is None and index_info.get("status") == "updated":
-                docx_undo_proof = index_info.get("docx_undo_proof")
-                if docx_undo_proof is None and docx_row_label:
-                    docx_undo_proof = create_docx_undo_proof(
-                        index_file_id=docx_id,
-                        destination_folder_id=destination["folder_id"],
-                        operation_id=operation_id,
-                        session_number=session_num,
-                        row_label=docx_row_label,
-                        row_identity_mode=docx_row_mode,
-                        row_date_text=docx_row_date,
-                        link=link,
-                        original_cell_xml=index_snapshot,
-                        created_at=datetime.now(timezone.utc).isoformat(),
-                    )
-            if docx_undo_proof is not None and docx_row_label and post_cell_xml:
-                docx_completion_receipt = create_docx_completion_receipt(
-                    index_file_id=docx_id,
-                    destination_folder_id=destination["folder_id"],
-                    operation_id=operation_id,
-                    session_number=session_num,
-                    row_label=docx_row_label,
-                    row_identity_mode=docx_row_mode,
-                    row_date_text=docx_row_date,
-                    link=link,
-                    original_cell_xml=index_snapshot,
-                    post_cell_xml=post_cell_xml,
-                    created_at=datetime.now(timezone.utc).isoformat(),
-                )
-
         folder_key = next(
             (key for key, value in config.FOLDERS.items() if value.get("code") == destination["grade"]),
             None,
@@ -380,7 +493,15 @@ def complete_destination(
         if folder_key is None:
             raise UploadLifecycleError(f"No Grade OAuth/token configuration exists for {destination['grade']}.")
 
-        state_fields = {
+        docx_updated, index_state_fields, undo_extra_fields = _finalize_index_proof_fields(
+            stored_index=stored_index,
+            index_info=index_info,
+            destination=destination,
+            operation_id=operation_id,
+            session_num=session_num,
+            link=link,
+        )
+        state_fields: dict[str, Any] = {
             "topic": rec.topic, "grade": destination["grade"],
             "part_number": destination["part_number"],
             "destination_folder_id": destination["folder_id"],
@@ -391,19 +512,13 @@ def complete_destination(
             "ownership_proof": ownership_proof,
             "index_result": index_info.get("status"),
             "index_file_id_verified": index_info.get("file_id", destination["index_file_id"]),
-            "docx_id": docx_id, "docx_name": docx_name,
-            "docx_row_label": docx_row_label if docx_updated else None,
-            "docx_row_mode": docx_row_mode if docx_updated else None,
-            "docx_row_date": docx_row_date if docx_updated else None,
-            "original_cell_xml": index_snapshot,
-            "post_cell_xml": post_cell_xml if docx_updated else [],
-            "docx_undo_proof": docx_undo_proof if docx_updated else None,
-            "docx_completion_receipt": docx_completion_receipt if docx_updated else None,
+            **index_state_fields,
         }
+
         state_store.mark_destination(rec.key, dest_key, "index_updated", **state_fields)
 
         if video_owned or docx_updated:
-            entry_id = undo.add({
+            undo_payload: dict[str, Any] = {
                 "idempotency_key": f"{rec.key}:{dest_key}:{drive_id}",
                 "rec_key": rec.key,
                 "state_destination": dest_key,
@@ -422,17 +537,23 @@ def complete_destination(
                 "operation_id": operation_id,
                 "ownership_proof": ownership_proof,
                 "link": link,
-                "docx_id": docx_id if docx_updated else None,
-                "docx_name": docx_name if docx_updated else None,
-                "docx_row_label": docx_row_label if docx_updated else None,
-                "docx_row_mode": docx_row_mode if docx_updated else None,
-                "docx_row_date": docx_row_date if docx_updated else None,
                 "docx_updated": docx_updated,
-                "original_cell_xml": index_snapshot if docx_updated else [],
-                "post_cell_xml": post_cell_xml if docx_updated else [],
-                "docx_undo_proof": docx_undo_proof if docx_updated else None,
-                "docx_completion_receipt": docx_completion_receipt if docx_updated else None,
-            })
+            }
+            if docx_updated:
+                undo_payload.update(undo_extra_fields)
+            else:
+                undo_payload.update({
+                    "docx_id": None,
+                    "docx_name": None,
+                    "docx_row_label": None,
+                    "docx_row_mode": None,
+                    "docx_row_date": None,
+                    "original_cell_xml": [],
+                    "post_cell_xml": [],
+                    "docx_undo_proof": None,
+                    "docx_completion_receipt": None,
+                })
+            entry_id = undo.add(undo_payload)
             bot.send_message(
                 f"Done with <code>{filename}</code> in {folder['name']}. Made a mistake?",
                 reply_markup={"inline_keyboard": [[

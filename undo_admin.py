@@ -20,18 +20,21 @@ from backup_restore import (
     create_backup_archive_bytes,
     restore_backup_archive,
 )
-from drive_api import get_drive_service
+from drive_api import get_docs_service, get_drive_service
 from state import StateStore
 from telegram_bot import TelegramBot
 from undo_ownership import (
     DocxRevertOutcome,
     DriveRemovalOutcome,
     create_drive_action_receipt,
+    create_index_action_receipt,
+    resolve_entry_index_kind,
     verify_and_remove_drive_video,
     verify_and_revert_docx_in_drive,
     verify_configured_docx_target,
-    verify_entry_docx_undo_authorization,
     verify_entry_drive_action_receipt,
+    verify_entry_index_action_receipt,
+    verify_entry_index_undo_authorization,
     verify_entry_ownership_proof,
     verify_reconciled_drive_action,
 )
@@ -254,7 +257,7 @@ def _handle_restore_from_telegram(bot: "TelegramBot", file_id: str, filename: st
 def _has_verified_docx_undo(e: dict) -> bool:
     if e.get("docx_updated") is not True:
         return False
-    auth = verify_entry_docx_undo_authorization(e)
+    auth = verify_entry_index_undo_authorization(e)
     if not auth.ok:
         return False
     return verify_configured_docx_target(e, auth.proof).ok
@@ -269,6 +272,8 @@ def _describe(e: dict) -> str:
             parts.append(f"remove the link from <b>{docx_label}</b> (cryptographic proof present; Drive index will be verified)")
         else:
             parts.append(f"leave <b>{docx_label}</b> untouched (no verifiable cryptographic DOCX Undo proof)")
+    if e.get("index_action_status") is not None and not verify_entry_index_action_receipt(e).ok:
+        parts.append("reject unverified imported index action status")
     proof_check = verify_entry_ownership_proof(e)
     if e.get("drive_action_status") is not None and not verify_entry_drive_action_receipt(e).ok:
         parts.append("reject unverified imported Drive action status")
@@ -312,7 +317,9 @@ def _handle_undo_ask(bot: "TelegramBot", entry_id: str) -> None:
     elif has_video_proof:
         confirm_label = "✅ Yes, undo (verify & move video to Bin)"
     elif has_docx_proof:
-        confirm_label = "✅ Yes, undo verified DOCX link (leave video untouched)"
+        kind, _ = resolve_entry_index_kind(e)
+        kind_label = "Google Doc" if kind == "google_doc" else "DOCX"
+        confirm_label = f"✅ Yes, undo verified {kind_label} link (leave video untouched)"
     else:
         confirm_label = "ℹ️ Unverified entry (no Drive changes allowed)"
     bot.send_message(
@@ -447,7 +454,73 @@ def _execute_verified_video_undo(
     return False, False, "", False
 
 
-def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
+def _execute_verified_index_undo(
+    *,
+    drive,
+    docs,
+    folder: dict,
+    store: UndoStore,
+    e: dict,
+    entry_id: str,
+    reconcile_index_status: object,
+    lines: list[str],
+) -> tuple[bool, Optional[DocxRevertOutcome], str]:
+    """Execute verified DOCX or native Google Docs Undo; never proceed to video removal on failure."""
+    kind, _ = resolve_entry_index_kind(e)
+    docs_client = docs
+    if kind == "google_doc" and docs_client is None:
+        docs_client = get_docs_service(folder)
+    was_pending_or_reverted = reconcile_index_status in ("pending_revert", "reverted")
+
+    def _persist_pending_revert() -> None:
+        if was_pending_or_reverted:
+            return
+        issued_at = datetime.now(timezone.utc).isoformat()
+        pending_receipt = create_index_action_receipt(
+            entry=e, action_status="pending_revert", issued_at=issued_at,
+        )
+        if pending_receipt is None:
+            raise RuntimeError("Could not sign pending index Undo receipt.")
+        store.mark_index_action_pending(
+            entry_id, "pending_revert", receipt=pending_receipt, issued_at=issued_at,
+        )
+
+    docx_res = verify_and_revert_docx_in_drive(
+        drive, e, docs=docs_client, before_mutation=_persist_pending_revert,
+    )
+    if docx_res.ok:
+        if docx_res.outcome == DocxRevertOutcome.REVERTED or reconcile_index_status == "pending_revert":
+            try:
+                issued_at = datetime.now(timezone.utc).isoformat()
+                done_receipt = create_index_action_receipt(
+                    entry=e, action_status="reverted", issued_at=issued_at,
+                )
+                if done_receipt is None:
+                    raise RuntimeError("Could not sign completed index Undo receipt.")
+                store.mark_index_action_completed(
+                    entry_id, "reverted", receipt=done_receipt, issued_at=issued_at,
+                )
+            except Exception as exc:
+                log.error("Index revert succeeded for %s, but saving receipt failed: %s", entry_id, exc)
+                lines.append(f"⚠️ Index link was reverted, but saving completion receipt failed ({exc}).")
+                return False, docx_res.outcome, f"Receipt save failed: {exc}"
+        lines.append(f"📝 {docx_res.message}")
+        return True, docx_res.outcome, ""
+
+    if not was_pending_or_reverted and docx_res.outcome in (
+        DocxRevertOutcome.VERIFICATION_FAILED,
+        DocxRevertOutcome.CELL_MODIFIED,
+        DocxRevertOutcome.FILE_NOT_FOUND,
+        DocxRevertOutcome.METADATA_UNAVAILABLE,
+    ):
+        try:
+            store.clear_index_action_pending(entry_id)
+        except Exception:
+            pass
+    return False, docx_res.outcome, (docx_res.detail or docx_res.message)
+
+
+def _handle_undo_yes(bot: "TelegramBot", entry_id: str, *, docs=None) -> None:
     """Perform Undo only after cryptographic proofs, receipts, config bindings, and live Drive checks."""
     store = UndoStore(config.UNDO_FILE)
     e = store.get(entry_id)
@@ -458,10 +531,21 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
     proof_check = verify_entry_ownership_proof(e)
     reconcile_status = e.get("drive_action_status")
     receipt_check = verify_entry_drive_action_receipt(e) if reconcile_status is not None else None
+    reconcile_index_status = e.get("index_action_status")
+    index_receipt_check = verify_entry_index_action_receipt(e) if reconcile_index_status is not None else None
+
     docx_claimed = e.get("docx_updated") is True
-    docx_sig_check = verify_entry_docx_undo_authorization(e) if docx_claimed else None
+    docx_sig_check = verify_entry_index_undo_authorization(e) if docx_claimed else None
     docx_cfg_check = verify_configured_docx_target(e, docx_sig_check.proof) if (docx_sig_check and docx_sig_check.ok) else None
     docx_authorized = bool(docx_claimed and docx_sig_check and docx_sig_check.ok and docx_cfg_check and docx_cfg_check.ok)
+
+    if reconcile_index_status is not None and (not index_receipt_check or not index_receipt_check.ok):
+        reason = index_receipt_check.reason if index_receipt_check else "Missing index action receipt."
+        bot.send_message(
+            f"🛡️ <b>DOCX Undo verification failed:</b> {reason} "
+            "Imported or unauthenticated index action statuses are not accepted; nothing was changed and local state was preserved."
+        )
+        return
 
     if reconcile_status is not None and (not receipt_check or not receipt_check.ok or not proof_check.ok):
         reason = receipt_check.reason if receipt_check else proof_check.reason
@@ -514,22 +598,39 @@ def _handle_undo_yes(bot: "TelegramBot", entry_id: str) -> None:
     local_drive_status_save_failed = False
 
     if docx_authorized:
-        docx_res = verify_and_revert_docx_in_drive(drive, e)
-        if docx_res.ok:
-            lines.append(f"📝 {docx_res.message}")
-        elif docx_res.outcome == DocxRevertOutcome.CELL_MODIFIED:
+        try:
+            idx_ok, idx_outcome, idx_detail = _execute_verified_index_undo(
+                drive=drive,
+                docs=docs,
+                folder=folder,
+                store=store,
+                e=e,
+                entry_id=entry_id,
+                reconcile_index_status=reconcile_index_status,
+                lines=lines,
+            )
+        except Exception as exc:
+            log.error("Index Undo initialization failed for %s: %s", entry_id, exc, exc_info=True)
             bot.send_message(
-                f"🛡️ <b>DOCX Undo aborted to protect later edits:</b> {docx_res.message} "
-                "The video and local state were preserved."
+                f"⚠️ <b>Index Undo failed:</b> {exc}. "
+                "The linked video and local state were preserved — tap Undo again to retry."
             )
             return
-        elif docx_res.outcome == DocxRevertOutcome.VERIFICATION_FAILED:
-            bot.send_message(f"🛡️ <b>DOCX Undo verification failed:</b> {docx_res.detail or docx_res.message}")
+        if not idx_ok:
+            # Never trash or delete the linked video when Google Docs / DOCX Undo fails.
+            if idx_outcome == DocxRevertOutcome.CELL_MODIFIED:
+                bot.send_message(
+                    f"🛡️ <b>DOCX Undo aborted to protect later edits:</b> {idx_detail} "
+                    "The video and local state were preserved."
+                )
+            elif idx_outcome == DocxRevertOutcome.VERIFICATION_FAILED:
+                bot.send_message(f"🛡️ <b>DOCX Undo verification failed:</b> {idx_detail}")
+            else:
+                bot.send_message(
+                    f"⚠️ <b>Index Undo failed:</b> {idx_detail} "
+                    "The linked video was left untouched and this stays in /undo — tap Undo again to retry."
+                )
             return
-        else:
-            ok = False
-            log.error("Undo docx failed: %s (%s)", docx_res.message, docx_res.detail)
-            lines.append(f"⚠️ {docx_res.message}")
 
     if e.get("video_id"):
         vid_ok, drive_action_confirmed, drive_action_label, local_drive_status_save_failed = _execute_verified_video_undo(

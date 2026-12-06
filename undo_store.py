@@ -141,6 +141,53 @@ class UndoStore:
             e.pop("drive_action_receipt", None)
             self._save()
 
+    def mark_index_action_pending(
+        self,
+        entry_id: str,
+        action_status: str,
+        *,
+        receipt: Optional[dict] = None,
+        issued_at: Optional[str] = None,
+    ) -> None:
+        """Persist pre-request index Undo intent and signed receipt before mutating Docs/DOCX."""
+        e = self.get(entry_id)
+        if e:
+            e["index_action_status"] = action_status
+            e["index_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
+            if receipt is not None:
+                e["index_action_receipt"] = receipt
+            else:
+                e.pop("index_action_receipt", None)
+            self._save()
+
+    def mark_index_action_completed(
+        self,
+        entry_id: str,
+        action_status: str,
+        *,
+        receipt: Optional[dict] = None,
+        issued_at: Optional[str] = None,
+    ) -> None:
+        """Persist confirmed index Undo completion and signed receipt for idempotent retry."""
+        e = self.get(entry_id)
+        if e:
+            e["index_action_status"] = action_status
+            e["index_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
+            if receipt is not None:
+                e["index_action_receipt"] = receipt
+            else:
+                e.pop("index_action_receipt", None)
+            self._save()
+
+    def clear_index_action_pending(self, entry_id: str) -> None:
+        """Clear pending index Undo status when safely aborted prior to modifying the document."""
+        e = self.get(entry_id)
+        if e and str(e.get("index_action_status", "")).startswith("pending_"):
+            e.pop("index_action_status", None)
+            e.pop("index_action_at", None)
+            e.pop("index_action_receipt", None)
+            self._save()
+
     def mark_undone(self, entry_id: str) -> None:
         """Mark an entry as undone.
 

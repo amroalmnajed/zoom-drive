@@ -22,11 +22,16 @@ from routing import RoutingConfigurationError, resolve_destination
 from undo_ownership import (
     BACKUP_FORMAT_VERSION,
     VALID_DRIVE_ACTION_STATUSES,
+    VALID_INDEX_ACTION_STATUSES,
+    VALID_INDEX_KINDS,
     create_backup_manifest,
     verify_backup_manifest,
     verify_entry_docx_completion_receipt,
     verify_entry_docx_undo_proof,
     verify_entry_drive_action_receipt,
+    verify_entry_gdoc_completion_receipt,
+    verify_entry_gdoc_undo_proof,
+    verify_entry_index_action_receipt,
 )
 from undo_store import UndoStore
 from utils import get_state_io_lock
@@ -354,8 +359,10 @@ def validate_processed_state_data(data: object) -> tuple[bool, Optional[RestoreO
                 for str_field in (
                     "topic", "grade", "destination_folder_id", "index_file_id",
                     "drive_file_id", "web_view_link", "index_result",
-                    "index_file_id_verified", "docx_id", "docx_name",
-                    "docx_row_label", "docx_row_mode", "docx_row_date", "error", "operation_id",
+                    "index_file_id_verified", "index_kind", "docx_id", "docx_name",
+                    "docx_row_label", "docx_row_mode", "docx_row_date",
+                    "gdoc_pre_revision_id", "gdoc_post_revision_id",
+                    "error", "operation_id",
                 ):
                     if str_field in dest and dest[str_field] is not None and not isinstance(dest[str_field], str):
                         return (
@@ -363,14 +370,23 @@ def validate_processed_state_data(data: object) -> tuple[bool, Optional[RestoreO
                             RestoreOutcome.INVALID_STATE_STRUCTURE,
                             f"processed.json destination {key!r}.{dest_key!r} field {str_field!r} must be a string.",
                         )
-                for proof_field in ("ownership_proof", "docx_undo_proof", "docx_completion_receipt"):
+                if dest.get("index_kind") is not None and dest.get("index_kind") not in VALID_INDEX_KINDS:
+                    return (
+                        False,
+                        RestoreOutcome.INVALID_STATE_STRUCTURE,
+                        f"processed.json destination {key!r}.{dest_key!r} field 'index_kind' is unsupported.",
+                    )
+                for proof_field in (
+                    "ownership_proof", "docx_undo_proof", "docx_completion_receipt",
+                    "gdoc_undo_proof", "gdoc_completion_receipt",
+                ):
                     if proof_field in dest and dest[proof_field] is not None and not isinstance(dest[proof_field], dict):
                         return (
                             False,
                             RestoreOutcome.INVALID_STATE_STRUCTURE,
                             f"processed.json destination {key!r}.{dest_key!r} field {proof_field!r} must be a JSON object.",
                         )
-                for xml_field in ("original_cell_xml", "post_cell_xml"):
+                for xml_field in ("original_cell_xml", "post_cell_xml", "original_cell_snapshot", "post_cell_snapshot"):
                     if xml_field in dest and dest[xml_field] is not None:
                         xml_list = dest[xml_field]
                         if not isinstance(xml_list, list) or any(not isinstance(item, str) for item in xml_list):
@@ -479,9 +495,11 @@ def validate_undo_history_data(data: object) -> tuple[bool, Optional[RestoreOutc
         for str_field in (
             "idempotency_key", "rec_key", "state_destination", "topic",
             "folder_key", "folder_name", "grade", "destination_folder_id",
-            "video_name", "video_id", "ownership", "link", "docx_id", "docx_name",
-            "docx_row_label", "docx_row_mode", "docx_row_date",
+            "video_name", "video_id", "ownership", "link", "index_kind",
+            "docx_id", "docx_name", "docx_row_label", "docx_row_mode", "docx_row_date",
+            "gdoc_pre_revision_id", "gdoc_post_revision_id",
             "operation_id", "drive_action_status", "drive_action_at",
+            "index_action_status", "index_action_at",
         ):
             if str_field in entry and entry[str_field] is not None and not isinstance(entry[str_field], str):
                 return (
@@ -489,6 +507,19 @@ def validate_undo_history_data(data: object) -> tuple[bool, Optional[RestoreOutc
                     RestoreOutcome.INVALID_STATE_STRUCTURE,
                     f"undo_history.json[{idx}] field {str_field!r} must be a string.",
                 )
+        if entry.get("index_kind") is not None and entry.get("index_kind") not in VALID_INDEX_KINDS:
+            return (
+                False,
+                RestoreOutcome.INVALID_STATE_STRUCTURE,
+                f"undo_history.json[{idx}] field 'index_kind' has unsupported value {entry.get('index_kind')!r}.",
+            )
+        idx_action_status = entry.get("index_action_status")
+        if idx_action_status is not None and idx_action_status not in VALID_INDEX_ACTION_STATUSES:
+            return (
+                False,
+                RestoreOutcome.INVALID_STATE_STRUCTURE,
+                f"undo_history.json[{idx}] field 'index_action_status' has unsupported value {idx_action_status!r}.",
+            )
         action_status = entry.get("drive_action_status")
         if action_status is not None and action_status not in VALID_DRIVE_ACTION_STATUSES:
             return (
@@ -496,7 +527,10 @@ def validate_undo_history_data(data: object) -> tuple[bool, Optional[RestoreOutc
                 RestoreOutcome.INVALID_STATE_STRUCTURE,
                 f"undo_history.json[{idx}] field 'drive_action_status' has unsupported value {action_status!r}.",
             )
-        for proof_field in ("ownership_proof", "docx_undo_proof", "docx_completion_receipt", "drive_action_receipt"):
+        for proof_field in (
+            "ownership_proof", "docx_undo_proof", "docx_completion_receipt",
+            "gdoc_undo_proof", "gdoc_completion_receipt", "drive_action_receipt", "index_action_receipt",
+        ):
             if proof_field in entry and entry[proof_field] is not None and not isinstance(entry[proof_field], dict):
                 return (
                     False,
@@ -504,7 +538,7 @@ def validate_undo_history_data(data: object) -> tuple[bool, Optional[RestoreOutc
                     f"undo_history.json[{idx}] field {proof_field!r} must be a JSON object.",
                 )
 
-        for xml_field in ("original_cell_xml", "post_cell_xml"):
+        for xml_field in ("original_cell_xml", "post_cell_xml", "original_cell_snapshot", "post_cell_snapshot"):
             if xml_field in entry and entry[xml_field] is not None:
                 xml_list = entry[xml_field]
                 if not isinstance(xml_list, list) or any(not isinstance(item, str) for item in xml_list):
@@ -1007,6 +1041,33 @@ def _sanitize_restored_undo_entries(entries: list[dict[str, Any]]) -> bool:
                 entry.get("id"),
             )
             entry.pop("docx_completion_receipt", None)
+            changed = True
+        has_idx_action = (
+            entry.get("index_action_status") is not None
+            or entry.get("index_action_receipt") is not None
+        )
+        if has_idx_action and not verify_entry_index_action_receipt(entry).ok:
+            log.warning(
+                "Reset unverified imported index action status/receipt for restored Undo entry %s.",
+                entry.get("id"),
+            )
+            entry.pop("index_action_status", None)
+            entry.pop("index_action_at", None)
+            entry.pop("index_action_receipt", None)
+            changed = True
+        if entry.get("gdoc_undo_proof") is not None and not verify_entry_gdoc_undo_proof(entry).ok:
+            log.warning(
+                "Removed unverified imported Google Docs snapshot proof for restored Undo entry %s.",
+                entry.get("id"),
+            )
+            entry.pop("gdoc_undo_proof", None)
+            changed = True
+        if entry.get("gdoc_completion_receipt") is not None and not verify_entry_gdoc_completion_receipt(entry).ok:
+            log.warning(
+                "Removed unverified imported Google Docs completion receipt for restored Undo entry %s.",
+                entry.get("id"),
+            )
+            entry.pop("gdoc_completion_receipt", None)
             changed = True
     return changed
 
