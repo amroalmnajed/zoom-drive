@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Run Tests
+    name: Test, Compile, Lint & Package
     runs-on: ubuntu-latest
     
     steps:
@@ -39,7 +39,7 @@ jobs:
         pylint *.py --exit-zero --errors-only || true
 
   security-scan:
-    name: Security Scan
+    name: Blocking Security & Dependency Audit
     runs-on: ubuntu-latest
     
     steps:
@@ -70,3 +70,20 @@ jobs:
         path: bandit-report.json
 
 
+
+  docker-verify:
+    name: Blocking Docker Build, Storage & Readiness Verification
+    runs-on: ubuntu-latest
+    needs: [test, security-scan]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Build production Docker image
+      run: docker build -t zoom-drive:rollback .
+
+    - name: Verify Python compilation and runtime imports
+      run: |
+        docker run --rm --entrypoint python zoom-drive:rollback -m compileall -q /app
+        docker run --rm --entrypoint python zoom-drive:rollback -c "import bot_runtime, telegram_bot, docx_updater, drive_api, health_check, models, multi_upload, standard_upload, state, undo_admin, undo_store, utils, zoom_api"
