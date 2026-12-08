@@ -1,3 +1,5 @@
+# Secret environment file must never enter the Docker build context
+.env
 # Git
 .git
 .gitignore
