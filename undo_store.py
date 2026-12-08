@@ -3,12 +3,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-
-from utils import atomic_write_json, get_state_io_lock
 
 log = logging.getLogger("zoom_to_drive")
 
@@ -26,48 +25,31 @@ class UndoStore:
         """
         self.path = path
         self._data: list[dict] = []
-        with get_state_io_lock(path.parent):
-            if path.exists():
-                try:
-                    loaded = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(loaded, list) or any(not isinstance(item, dict) for item in loaded):
-                        raise ValueError("undo history must be a list of objects")
-                    self._data = loaded
-                except (json.JSONDecodeError, OSError, ValueError) as exc:
-                    log.error("Could not safely read %s (%s); refusing to overwrite Undo history.", path, exc)
-                    raise
+        if path.exists():
+            try:
+                self._data = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                log.warning("Could not read %s (%s); starting empty.", path, exc)
 
     def _save(self) -> None:
-        """Atomically persist Undo history without replacing unreadable history."""
-        with get_state_io_lock(self.path.parent):
-            self._data = self._data[-MAX_ENTRIES:]
-            atomic_write_json(self.path, self._data)
+        """Persist undo history to disk, keeping only MAX_ENTRIES."""
+        self._data = self._data[-MAX_ENTRIES:]
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
 
     def add(self, entry: dict) -> str:
-        """Add an Undo entry, idempotently reusing an active lifecycle key."""
-        idempotency_key = entry.get("idempotency_key")
-        if idempotency_key:
-            existing = next(
-                (item for item in self._data
-                 if item.get("idempotency_key") == idempotency_key and not item.get("undone")),
-                None,
-            )
-            if existing:
-                entry_id = existing["id"]
-                created_at = existing.get("at", datetime.now(timezone.utc).isoformat())
-                existing.update(entry)
-                existing["id"] = entry_id
-                existing["at"] = created_at
-                existing["undone"] = False
-                self._save()
-                return entry_id
+        """Add an entry to undo history.
 
-        entry = {
-            "id": uuid.uuid4().hex[:10],
-            "at": datetime.now(timezone.utc).isoformat(),
-            "undone": False,
-            **entry,
-        }
+        Args:
+            entry: Dictionary with upload/docx metadata
+
+        Returns:
+            Unique entry ID for undo operations
+        """
+        entry = {"id": uuid.uuid4().hex[:10],
+                 "at": datetime.now(timezone.utc).isoformat(),
+                 "undone": False, **entry}
         self._data.append(entry)
         self._save()
         return entry["id"]
@@ -93,100 +75,6 @@ class UndoStore:
             List of entries (newest first) that haven't been undone
         """
         return [e for e in reversed(self._data) if not e.get("undone")][:n]
-
-    def mark_drive_action_pending(
-        self,
-        entry_id: str,
-        action_status: str,
-        *,
-        receipt: Optional[dict] = None,
-        issued_at: Optional[str] = None,
-    ) -> None:
-        """Persist pre-request Drive action intent and optional signed receipt before mutating Drive."""
-        e = self.get(entry_id)
-        if e:
-            e["drive_action_status"] = action_status
-            e["drive_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
-            if receipt is not None:
-                e["drive_action_receipt"] = receipt
-            else:
-                e.pop("drive_action_receipt", None)
-            self._save()
-
-    def mark_drive_action_completed(
-        self,
-        entry_id: str,
-        action_status: str,
-        *,
-        receipt: Optional[dict] = None,
-        issued_at: Optional[str] = None,
-    ) -> None:
-        """Persist confirmed Drive action result and signed receipt even if later writes fail."""
-        e = self.get(entry_id)
-        if e:
-            e["drive_action_status"] = action_status
-            e["drive_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
-            if receipt is not None:
-                e["drive_action_receipt"] = receipt
-            else:
-                e.pop("drive_action_receipt", None)
-            self._save()
-
-    def clear_drive_action_pending(self, entry_id: str) -> None:
-        """Clear a pending Drive action status and receipt when aborted before mutating Drive."""
-        e = self.get(entry_id)
-        if e and str(e.get("drive_action_status", "")).startswith("pending_"):
-            e.pop("drive_action_status", None)
-            e.pop("drive_action_at", None)
-            e.pop("drive_action_receipt", None)
-            self._save()
-
-    def mark_index_action_pending(
-        self,
-        entry_id: str,
-        action_status: str,
-        *,
-        receipt: Optional[dict] = None,
-        issued_at: Optional[str] = None,
-    ) -> None:
-        """Persist pre-request index Undo intent and signed receipt before mutating Docs/DOCX."""
-        e = self.get(entry_id)
-        if e:
-            e["index_action_status"] = action_status
-            e["index_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
-            if receipt is not None:
-                e["index_action_receipt"] = receipt
-            else:
-                e.pop("index_action_receipt", None)
-            self._save()
-
-    def mark_index_action_completed(
-        self,
-        entry_id: str,
-        action_status: str,
-        *,
-        receipt: Optional[dict] = None,
-        issued_at: Optional[str] = None,
-    ) -> None:
-        """Persist confirmed index Undo completion and signed receipt for idempotent retry."""
-        e = self.get(entry_id)
-        if e:
-            e["index_action_status"] = action_status
-            e["index_action_at"] = issued_at or datetime.now(timezone.utc).isoformat()
-            if receipt is not None:
-                e["index_action_receipt"] = receipt
-            else:
-                e.pop("index_action_receipt", None)
-            self._save()
-
-    def clear_index_action_pending(self, entry_id: str) -> None:
-        """Clear pending index Undo status when safely aborted prior to modifying the document."""
-        e = self.get(entry_id)
-        if e and str(e.get("index_action_status", "")).startswith("pending_"):
-            e.pop("index_action_status", None)
-            e.pop("index_action_at", None)
-            e.pop("index_action_receipt", None)
-            self._save()
 
     def mark_undone(self, entry_id: str) -> None:
         """Mark an entry as undone.

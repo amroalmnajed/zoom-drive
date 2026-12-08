@@ -12,139 +12,15 @@ from utils import human_duration, human_size
 
 log = logging.getLogger("zoom_to_drive")
 
-_UNSET = object()
-
-
 class TelegramBot:
-    """Telegram Bot API wrapper with unified user and chat authorization."""
-
-    def __init__(
-        self,
-        token: str,
-        chat_id: str,
-        authorized_user_ids: object = _UNSET,
-    ) -> None:
+    def __init__(self, token: str, chat_id: str) -> None:
         self.token = token
-        self.chat_id = "" if chat_id is None else str(chat_id)
-        if authorized_user_ids is _UNSET:
-            authorized_user_ids = getattr(config, "TELEGRAM_AUTHORIZED_USER_IDS", "")
-        self.authorized_user_ids = authorized_user_ids
+        self.chat_id = str(chat_id)
         self.base_url = f"https://api.telegram.org/bot{token}"
         self.offset = 0
         self._queue: list[tuple] = []     # interpreted commands waiting to be returned
         self._multi_state = None          # Track multi-folder selection state
-        if not self.has_valid_authorization():
-            log.warning(
-                "Telegram authorization is missing or invalid; incoming updates will be rejected (fail closed)."
-            )
         self._flush_old_updates()
-
-    def _authorization_context(self) -> Optional[tuple[int, frozenset[int]]]:
-        """Return (allowed_chat_id, authorized_user_ids) or None if config is missing or malformed."""
-        allowed_chat_id = config.parse_telegram_chat_id(getattr(self, "chat_id", None))
-        auth_raw = getattr(self, "authorized_user_ids", None)
-        valid, authorized_users, _ = config.validate_telegram_authorized_user_ids(auth_raw)
-        if allowed_chat_id is None or not valid or not authorized_users:
-            return None
-        return allowed_chat_id, authorized_users
-
-    def has_valid_authorization(self) -> bool:
-        """Return True when both allowed chat ID and authorized user IDs are validly configured."""
-        return self._authorization_context() is not None
-
-    @staticmethod
-    def _is_authorized_user(user_obj: object, authorized_users: frozenset[int]) -> bool:
-        if not isinstance(user_obj, dict):
-            return False
-        if bool(user_obj.get("is_bot")):
-            return False
-        user_id = config.parse_telegram_user_id(user_obj.get("id"))
-        return user_id is not None and user_id in authorized_users
-
-    @classmethod
-    def _is_authorized_callback(
-        cls,
-        cb: object,
-        allowed_chat_id: int,
-        authorized_users: frozenset[int],
-    ) -> bool:
-        if not isinstance(cb, dict):
-            return False
-        if not cls._is_authorized_user(cb.get("from"), authorized_users):
-            return False
-        cb_msg = cb.get("message")
-        if not isinstance(cb_msg, dict):
-            return False
-        chat_obj = cb_msg.get("chat")
-        if not isinstance(chat_obj, dict):
-            return False
-        origin_chat_id = config.parse_telegram_chat_id(chat_obj.get("id"))
-        return origin_chat_id is not None and origin_chat_id == allowed_chat_id
-
-    @classmethod
-    def _is_authorized_message(
-        cls,
-        msg: object,
-        allowed_chat_id: int,
-        authorized_users: frozenset[int],
-    ) -> bool:
-        if not isinstance(msg, dict):
-            return False
-        if msg.get("sender_chat") is not None:
-            return False
-        if not cls._is_authorized_user(msg.get("from"), authorized_users):
-            return False
-        chat_obj = msg.get("chat")
-        if not isinstance(chat_obj, dict):
-            return False
-        msg_chat_id = config.parse_telegram_chat_id(chat_obj.get("id"))
-        return msg_chat_id is not None and msg_chat_id == allowed_chat_id
-
-    def is_authorized_update(self, update: object) -> bool:
-        """Enforce one fail-closed authorization policy for every incoming Telegram update."""
-        if not isinstance(update, dict):
-            return False
-        ctx = self._authorization_context()
-        if ctx is None:
-            return False
-        allowed_chat_id, authorized_users = ctx
-
-        if "callback_query" in update and update["callback_query"] is not None:
-            return self._is_authorized_callback(update["callback_query"], allowed_chat_id, authorized_users)
-        if "message" in update and update["message"] is not None:
-            return self._is_authorized_message(update["message"], allowed_chat_id, authorized_users)
-        if "edited_message" in update and update["edited_message"] is not None:
-            return self._is_authorized_message(update["edited_message"], allowed_chat_id, authorized_users)
-        return False
-
-    def _log_unauthorized_update(self, update: object) -> None:
-        """Log rejected update context without mutating state or sending Telegram messages."""
-        if not isinstance(update, dict):
-            log.warning("Rejected non-dict Telegram update.")
-            return
-        if "callback_query" in update and isinstance(update["callback_query"], dict):
-            cb = update["callback_query"]
-            sender = cb.get("from") if isinstance(cb.get("from"), dict) else {}
-            msg = cb.get("message") if isinstance(cb.get("message"), dict) else {}
-            chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
-            log.warning(
-                "Rejected unauthorized Telegram callback_query (from_id=%r, chat_id=%r).",
-                sender.get("id"),
-                chat.get("id"),
-            )
-            return
-        msg = update.get("message") if isinstance(update.get("message"), dict) else update.get("edited_message")
-        if isinstance(msg, dict):
-            sender = msg.get("from") if isinstance(msg.get("from"), dict) else {}
-            chat = msg.get("chat") if isinstance(msg.get("chat"), dict) else {}
-            log.warning(
-                "Rejected unauthorized Telegram message (from_id=%r, chat_id=%r, has_sender_chat=%s).",
-                sender.get("id"),
-                chat.get("id"),
-                msg.get("sender_chat") is not None,
-            )
-            return
-        log.warning("Rejected unsupported or unauthorized Telegram update (keys=%s).", list(update.keys()))
 
     def _flush_old_updates(self) -> None:
         try:
@@ -382,32 +258,22 @@ class TelegramBot:
                     continue
                 updates = resp.json().get("result", [])
                 for u in updates:
-                    if isinstance(u, dict) and "update_id" in u:
-                        self.offset = u["update_id"] + 1
-                    if not self.is_authorized_update(u):
-                        self._log_unauthorized_update(u)
-                        continue
-                    if "callback_query" in u and u["callback_query"] is not None:
+                    self.offset = u["update_id"] + 1
+                    if "callback_query" in u:
                         cb = u["callback_query"]
-                        cb_id = cb.get("id")
-                        data = str(cb.get("data", ""))
+                        if str(cb.get("from", {}).get("id")) != self.chat_id:
+                            continue
+                        data = cb.get("data", "")
+                        self.answer_callback(cb["id"], "Processing selection...")
 
                         if data == "skip":
-                            if cb_id:
-                                self.answer_callback(cb_id, "Processing selection...")
                             if msg_id: self.edit_message(msg_id, f"⏭ <b>Skipped:</b> {rec.topic}")
                             return ApprovalDecision("skip")
                         if data == "quit":
-                            if cb_id:
-                                self.answer_callback(cb_id, "Processing selection...")
                             if msg_id: self.edit_message(msg_id, "🛑 <b>Stopped execution.</b>")
                             return ApprovalDecision("quit")
                         if data.startswith("ok:") or data.startswith("f:"):
-                            f_key = data.split(":", 1)[1]
-                            if f_key not in folders:
-                                continue
-                            if cb_id:
-                                self.answer_callback(cb_id, "Processing selection...")
+                            f_key = data.split(":")[1]
                             chosen = folders[f_key]['name']
                             if msg_id: self.edit_message(msg_id, f"✅ <b>Approved for:</b> {chosen} | {rec.topic}")
                             return ApprovalDecision("upload", f_key)
@@ -443,32 +309,25 @@ class TelegramBot:
                     continue
                 updates = resp.json().get("result", [])
                 for u in updates:
-                    if isinstance(u, dict) and "update_id" in u:
-                        self.offset = u["update_id"] + 1
-                    if not self.is_authorized_update(u):
-                        self._log_unauthorized_update(u)
-                        continue
-                    if "callback_query" in u and u["callback_query"] is not None:
+                    self.offset = u["update_id"] + 1
+                    if "callback_query" in u:
                         cb = u["callback_query"]
-                        cb_id = cb.get("id")
-                        data = str(cb.get("data", ""))
+                        if str(cb.get("from", {}).get("id")) != self.chat_id:
+                            continue
+                        data = cb.get("data", "")
                         if data.startswith("s:"):
-                            raw_s = data.split(":", 1)[1]
-                            if not (raw_s.isascii() and raw_s.isdigit()):
-                                continue
-                            s_num = int(raw_s)
-                            if s_num < 1 or s_num > 999:
-                                continue
-                            if cb_id:
-                                self.answer_callback(cb_id, f"Session S{s_num} confirmed!")
+                            s_num = int(data.split(":")[1])
+                            self.answer_callback(cb["id"], f"Session S{s_num} confirmed!")
                             if msg_id: self.edit_message(msg_id, f"🎯 <b>Confirmed Session:</b> S{s_num}")
                             return s_num
-                    elif "message" in u and u["message"] is not None:
+                    elif "message" in u:
                         msg = u["message"]
-                        txt = (msg.get("text") or "").strip().lower()
+                        if str(msg.get("from", {}).get("id")) != self.chat_id:
+                            continue
+                        txt = msg.get("text", "").strip().lower()
                         if txt.startswith("s"):
                             txt = txt[1:]
-                        if txt.isascii() and txt.isdigit():
+                        if txt.isdigit():
                             s_num = int(txt)
                             if s_num < 1 or s_num > 999:
                                 self.send_message(f"❌ Invalid session number: {s_num}. Please enter a number between 1 and 999.")
@@ -480,52 +339,40 @@ class TelegramBot:
                 time.sleep(2)
 
     def _interpret(self, u: dict) -> Optional[tuple[str, object]]:
-        """Turn one authorized Telegram update into (command, arg), or None to ignore it."""
-        if not self.is_authorized_update(u):
-            self._log_unauthorized_update(u)
-            return None
-
+        """Turn one Telegram update into (command, arg), or None to ignore it."""
         cb = u.get("callback_query")
         if cb:
-            cb_id = cb.get("id")
+            if str(cb.get("from", {}).get("id")) != self.chat_id:
+                return None
             data = str(cb.get("data", ""))
-            for prefix, cmd in (("undoyes:", "undo_yes"), ("undono:", "undo_no"), ("undo:", "undo_ask"), ("resetyes:", "reset_yes"), ("resetno:", "reset_no")):
+            for prefix, cmd in (("undoyes:", "undo_yes"), ("undono:", "undo_no"), ("undo:", "undo_ask")):
                 if data.startswith(prefix):
-                    if cb_id:
-                        self.answer_callback(cb_id)
+                    self.answer_callback(cb["id"])
                     return cmd, data[len(prefix):]
             # Handle multi-folder callbacks
             if data.startswith("multi_rec:"):
-                if cb_id:
-                    self.answer_callback(cb_id)
+                self.answer_callback(cb["id"])
                 return "multi_rec_select", data.split(":", 1)[1]
             if data.startswith("multi_folder:"):
-                if cb_id:
-                    self.answer_callback(cb_id)
-                return "multi_toggle", data.split(":", 1)[1]
+                self.answer_callback(cb["id"])
+                return "multi_toggle", data.split(":")[1]
             if data == "multi_action:upload":
-                if cb_id:
-                    self.answer_callback(cb_id)
+                self.answer_callback(cb["id"])
                 return "multi_upload", ""
             if data == "multi_action:cancel":
-                if cb_id:
-                    self.answer_callback(cb_id)
+                self.answer_callback(cb["id"])
                 return "multi_cancel", ""
             return None
 
         msg = u.get("message") or u.get("edited_message")
-        if not msg:
+        if not msg or str(msg.get("chat", {}).get("id")) != self.chat_id:
             return None
 
         # Check for document upload (restore command)
-        if "document" in msg and msg["document"] is not None:
+        if "document" in msg:
             document = msg["document"]
-            if not isinstance(document, dict):
-                return None
             file_id = document.get("file_id")
-            if not file_id:
-                return None
-            file_name = document.get("file_name") or "unknown.zip"
+            file_name = document.get("file_name", "unknown.zip")
             self.send_message(f"📄 <b>Document received:</b> {file_name}\n\nAttempting to restore...")
             return "restore", (file_id, file_name)
 
@@ -539,11 +386,11 @@ class TelegramBot:
             days = config.LOOKBACK_DAYS
             dry_run = False
             if len(parts) > 1:
-                if parts[1].isascii() and parts[1].isdigit():
+                if parts[1].isdigit():
                     days = int(parts[1])
                 elif parts[1] == "--dry":
                     dry_run = True
-                    if len(parts) > 2 and parts[2].isascii() and parts[2].isdigit():
+                    if len(parts) > 2 and parts[2].isdigit():
                         days = int(parts[2])
 
             if dry_run:
@@ -558,7 +405,7 @@ class TelegramBot:
             return "undo_list", ""
         if cmd == "multi":
             days = config.LOOKBACK_DAYS
-            if len(parts) > 1 and parts[1].isascii() and parts[1].isdigit():
+            if len(parts) > 1 and parts[1].isdigit():
                 days = int(parts[1])
             return "multi", days
         self.send_message(
@@ -597,8 +444,7 @@ class TelegramBot:
                     time.sleep(2)
                     continue
                 for u in resp.json().get("result", []):
-                    if isinstance(u, dict) and "update_id" in u:
-                        self.offset = u["update_id"] + 1
+                    self.offset = u["update_id"] + 1
                     result = self._interpret(u)
                     if result:
                         self._queue.append(result)

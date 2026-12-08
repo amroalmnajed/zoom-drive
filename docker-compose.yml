@@ -13,14 +13,14 @@ services:
     # Environment variables (override .env if needed)
     environment:
       - PYTHONUNBUFFERED=1
-      - ENABLE_HEALTH_CHECK=true
       - HEALTH_PORT=8080
-      - DATA_DIR=/app/data
-      - REQUIRE_PERSISTENT_STORAGE=true
     
-    # Volume mounts for state persistence (keep all state/journals in /app/data on one filesystem)
+    # Volume mounts for state persistence
     volumes:
       - ./data:/app/data
+      - ./processed.json:/app/processed.json
+      - ./undo_history.json:/app/undo_history.json
+      - ./zoom_to_drive.log:/app/zoom_to_drive.log
       - ./credentials.json:/app/credentials.json:ro
       - ./token*.json:/app/token*.json:ro
       - ./service_account.json:/app/service_account.json:ro
@@ -40,9 +40,9 @@ services:
           cpus: '0.25'
           memory: 256M
     
-    # Health check (local readiness probe: mounted storage, valid config, no pending restore journal)
+    # Health check
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/readyz"]
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 30s
       timeout: 10s
       retries: 3

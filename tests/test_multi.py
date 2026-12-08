@@ -69,21 +69,37 @@ class FakeZoom:
 
 
 class TestGoogleDocsExport(unittest.TestCase):
-    def test_native_google_doc_is_explicitly_unsupported_for_writes(self):
-        calls = {"export": 0}
+    def test_export_omits_supports_all_drives(self):
+        calls = {}
+
         class Drive:
             def files(self):
                 return self
+
             def get(self, **kw):
                 return types.SimpleNamespace(execute=lambda: {
                     "mimeType": "application/vnd.google-apps.document"
                 })
+
             def export(self, **kw):
-                calls["export"] += 1
-                raise AssertionError("Native Google Docs export is not supported for updates")
-        with self.assertRaisesRegex(ValueError, "Native Google Docs"):
-            docx_updater._download(Drive(), "FILE1")
-        self.assertEqual(calls["export"], 0)
+                calls["export"] = kw
+                if "supportsAllDrives" in kw:
+                    raise TypeError("Got an unexpected keyword argument supportsAllDrives")
+                return types.SimpleNamespace(data=b"exported-docx")
+
+        class Down:
+            def __init__(self, fh, req):
+                self.fh, self.req = fh, req
+
+            def next_chunk(self):
+                self.fh.write(self.req.data)
+                return None, True
+
+        with patch("googleapiclient.http.MediaIoBaseDownload", Down):
+            buf = docx_updater._download(Drive(), "FILE1")
+        self.assertEqual(buf.getvalue(), b"exported-docx")
+        self.assertNotIn("supportsAllDrives", calls["export"])
+        self.assertEqual(calls["export"]["mimeType"], docx_updater.DOCX_MIME)
 
     def test_binary_download_keeps_supports_all_drives(self):
         calls = {}
@@ -120,12 +136,6 @@ class TestMultiRecordingSelection(unittest.TestCase):
         self.recs = [_rec("a", "G9 Class", 12), _rec("b", "G10 Revision", 11)]
         self.zoom = FakeZoom(self.recs)
         self.bot = FakeBot()
-        original_part_routing = config.PART_ROUTING
-        config.PART_ROUTING = {
-            "G9": {"1": {"folder_id": "g9p1", "index_file_id": "g9doc1"}},
-            "G10": {"1": {"folder_id": "g10p1", "index_file_id": "g10doc1"}},
-        }
-        self.addCleanup(setattr, config, "PART_ROUTING", original_part_routing)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config.STATE_FILE = Path(tmp.name) / "processed.json"
@@ -176,14 +186,13 @@ class TestMultiRecordingSelection(unittest.TestCase):
         first_key = next(iter(config.FOLDERS))
         self.bot._multi_state["selected_folders"].add(first_key)
         with patch.object(multi_upload, "ZoomClient", return_value=self.zoom), \
-             patch.object(multi_upload, "get_drive_service") as get_drive, \
-             patch.object(multi_upload, "complete_destination") as complete:
+             patch.object(multi_upload, "get_next_session_number", return_value=9), \
+             patch.object(multi_upload, "upload_recording") as upload:
             multi_upload._handle_multi_upload(self.bot)
-        get_drive.assert_not_called()
-        complete.assert_not_called()
         self.assertIsNone(self.bot._multi_state)
         dry_texts = [t for t, _ in self.bot.sent if "[dry-run]" in t]
         self.assertTrue(dry_texts)
+        upload.assert_not_called()
 
     def test_upload_before_recording_selection_is_blocked(self):
         with patch.object(multi_upload, "ZoomClient", return_value=self.zoom):
@@ -211,51 +220,31 @@ class TestMultiCallbackRouting(unittest.TestCase):
     def test_interpret_multi_rec_and_days(self):
         bot = TelegramBot.__new__(TelegramBot)
         bot.chat_id = "42"
-        bot.authorized_user_ids = "42"
         bot.answer_callback = MagicMock()
-        bot.send_message = MagicMock()
         cb = {
             "callback_query": {
                 "id": "cb1",
-                "from": {"id": 42},
-                "message": {"chat": {"id": 42}},
+                "from": {"id": "42"},
                 "data": "multi_rec:3",
             }
         }
         self.assertEqual(bot._interpret(cb), ("multi_rec_select", "3"))
         msg = {
             "message": {
-                "from": {"id": 42},
-                "chat": {"id": 42},
+                "chat": {"id": "42"},
                 "text": "/multi 14",
             }
         }
         self.assertEqual(bot._interpret(msg), ("multi", 14))
         default = {
             "message": {
-                "from": {"id": 42},
-                "chat": {"id": 42},
+                "chat": {"id": "42"},
                 "text": "/multi",
             }
         }
         cmd, days = bot._interpret(default)
         self.assertEqual(cmd, "multi")
         self.assertEqual(days, telegram_bot.config.LOOKBACK_DAYS)
-
-    def test_rejects_multi_without_user_or_originating_chat(self):
-        bot = TelegramBot.__new__(TelegramBot)
-        bot.chat_id = "-10042"
-        bot.authorized_user_ids = "777"
-        bot.answer_callback = MagicMock()
-        bot.send_message = MagicMock()
-        self.assertIsNone(
-            bot._interpret({"callback_query": {"id": "cb1", "from": {"id": 777}, "data": "multi_rec:3"}})
-        )
-        self.assertIsNone(
-            bot._interpret({"message": {"chat": {"id": -10042}, "text": "/multi 14"}})
-        )
-        bot.answer_callback.assert_not_called()
-        bot.send_message.assert_not_called()
 
 
 if __name__ == "__main__":
