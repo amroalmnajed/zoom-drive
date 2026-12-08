@@ -9,20 +9,17 @@ services:
   - type: web
     name: zoom-drive
     runtime: docker
-    plan: starter # Starter plan or higher is required for persistent disk support
-    healthCheckPath: /readyz
-    disk:
-      name: zoom-drive-data
-      mountPath: /app/data
-      sizeGB: 1
+    plan: free # Change to starter if adding a persistent disk
+    healthCheckPath: /health
+    # To attach a persistent disk (requires Starter plan or higher):
+    # disk:
+    #   name: zoom-drive-data
+    #   mountPath: /app/data
+    #   sizeGB: 1
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
       - key: ENABLE_HEALTH_CHECK
-        value: "true"
-      - key: DATA_DIR
-        value: /app/data
-      - key: REQUIRE_PERSISTENT_STORAGE
         value: "true"
       # Zoom Credentials
       - key: ZOOM_ACCOUNT_ID
@@ -38,17 +35,15 @@ services:
         sync: false
       - key: TELEGRAM_CHAT_ID
         sync: false
-      - key: TELEGRAM_AUTHORIZED_USER_IDS
+      # Google Drive Folders
+      - key: g10
         sync: false
-      # Explicitly verified per-Grade/Part Drive folders and binary DOCX index IDs
-      - key: PART_ROUTING_JSON
+      - key: g9
         sync: false
-      # Google Credentials (provide OAuth tokens or Service Account JSON via secrets)
+      # Google OAuth Tokens (paste the JSON content as string)
       - key: GOOGLE_TOKEN_G10_JSON
         sync: false
       - key: GOOGLE_TOKEN_G9_JSON
-        sync: false
-      - key: GOOGLE_SERVICE_ACCOUNT_JSON
         sync: false
       # Optional Settings
       - key: LOOKBACK_DAYS
@@ -58,6 +53,4 @@ services:
       - key: UPLOAD_CHUNK_MB
         value: "16"
       - key: UNDO_DELETE_PERMANENTLY
-        value: "0"
-      - key: UNDO_OWNERSHIP_HMAC_SECRET
-        sync: false
+        value: "1"

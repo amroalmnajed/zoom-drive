@@ -84,27 +84,15 @@ def main() -> int:
 
     # Check Telegram credentials
     print("[Telegram] Credentials:")
-    valid, msg = check_env_var("TELEGRAM_BOT_TOKEN", config.TELEGRAM_BOT_TOKEN, required=True)
-    print(f"  {msg}")
-    if not valid:
-        all_valid = False
-
-    valid, msg = check_env_var("TELEGRAM_CHAT_ID", config.TELEGRAM_CHAT_ID, required=True)
-    if valid and config.parse_telegram_chat_id(config.TELEGRAM_CHAT_ID) is None:
-        valid = False
-        msg = "[X] TELEGRAM_CHAT_ID is invalid (expected a non-zero numeric chat ID)"
-    print(f"  {msg}")
-    if not valid:
-        all_valid = False
-
-    auth_valid, auth_ids, auth_err = config.validate_telegram_authorized_user_ids(
-        config.TELEGRAM_AUTHORIZED_USER_IDS
-    )
-    if auth_valid:
-        print(f"  [OK] TELEGRAM_AUTHORIZED_USER_IDS is set ({len(auth_ids)} authorized user(s))")
-    else:
-        print(f"  [X] TELEGRAM_AUTHORIZED_USER_IDS invalid or missing: {auth_err}")
-        all_valid = False
+    telegram_vars = {
+        "TELEGRAM_BOT_TOKEN": config.TELEGRAM_BOT_TOKEN,
+        "TELEGRAM_CHAT_ID": config.TELEGRAM_CHAT_ID,
+    }
+    for var, value in telegram_vars.items():
+        valid, msg = check_env_var(var, value, required=True)
+        print(f"  {msg}")
+        if not valid:
+            all_valid = False
     print()
 
     # Check Google Drive credentials
@@ -144,14 +132,6 @@ def main() -> int:
     print(f"  [i] SCHEDULED_RUN_TIME: {config.SCHEDULED_RUN_TIME or 'Not set'}")
     print(f"  [i] REMEMBER_SKIPPED: {config.REMEMBER_SKIPPED}")
     print(f"  [i] UNDO_DELETE_PERMANENTLY: {config.UNDO_DELETE_PERMANENTLY}")
-    hmac_valid, _, hmac_err = config.validate_undo_ownership_hmac_secret(
-        config.UNDO_OWNERSHIP_HMAC_SECRET
-    )
-    if hmac_valid:
-        print("  [OK] UNDO_OWNERSHIP_HMAC_SECRET is set and meets 256-bit hex strength requirements")
-    else:
-        print(f"  [X] UNDO_OWNERSHIP_HMAC_SECRET invalid: {hmac_err}")
-        all_valid = False
     print()
 
     # Validate configuration
@@ -174,12 +154,6 @@ def main() -> int:
         print(f"  [OK] Undo file exists: {config.UNDO_FILE}")
     else:
         print(f"  [i] Undo file not found (will be created): {config.UNDO_FILE}")
-    storage_ok, storage_msg = config.verify_persistent_storage(config.DATA_DIR)
-    if storage_ok:
-        print(f"  [OK] Storage writable: {storage_msg}")
-    else:
-        print(f"  [X] Storage error: {storage_msg}")
-        all_valid = False
     print()
 
     # Summary

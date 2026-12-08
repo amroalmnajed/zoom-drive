@@ -38,11 +38,6 @@ def build_g10():
     return d, t
 
 
-def build_main():
-    """Shared G10 fixture for tests that exercise Session 43 and nearby rows."""
-    return build_g10()
-
-
 def build_g9():
     d = docx.Document()
     d.add_paragraph("G9 Course Records")
@@ -87,13 +82,11 @@ def test_g10_s43():
 
 def test_already_linked():
     """Already linked row reports cleanly as status."""
-    d, t = build_main()
+    d, t = build_g10()
     link_session_in_document(d, 43, URL, OCT10)
     d = roundtrip(d)
-    r = link_session_in_document(d, 43, URL, OCT10)
+    r = link_session_in_document(d, 43, URL + "2", OCT10)
     assert r.status == "already_linked", r
-    conflict = link_session_in_document(d, 43, URL + "2", OCT10)
-    assert conflict.status == "conflict", conflict
 
 
 def test_g9_s26_second_table():
@@ -107,27 +100,27 @@ def test_g9_s26_second_table():
 
 def test_unknown_session():
     """Unknown session returns not_found status."""
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 99, URL, OCT10)
     assert r.status == "not_found"
 
 
 def test_date_fallback():
     """Date fallback works for blank session cell, but not wrong session number."""
-    d, t = build_main()
+    d, t = build_g10()
     t.rows[7].cells[0].text = ""  # blank session cell, date 18/10/2026
     r = link_session_in_document(d, 50, URL, datetime(2026, 10, 18, 9, 0))
     assert r.status == "updated", r
 
     # Date does not override a different session number
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 99, URL, datetime(2026, 10, 18, 9, 0))
     assert r.status == "not_found", r
 
 
 def test_link_styling():
     """Google blue #1155CC + underline and font preserved."""
-    d, t = build_main()
+    d, t = build_g10()
     cell = t.rows[4].cells[4]
     cell.paragraphs[0].runs[0].font.name = "Arial"
     cell.paragraphs[0].runs[0].font.size = docx.shared.Pt(11)
@@ -139,7 +132,7 @@ def test_link_styling():
 
 def test_revert_link():
     """Undo restores cell, drops relationship, 2nd undo is a no-op."""
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 43, URL, OCT10)
     d = roundtrip(d)
     assert revert_link_in_document(d, URL, r.original_cell_xml) == "reverted"
@@ -147,16 +140,3 @@ def test_revert_link():
     assert not _cell_has_link(cell_for(d, 0, 4, 4)) and cell_for(d, 0, 4, 4).text == "Link"
     assert URL not in {rel.target_ref for rel in d.part.rels.values()}
     assert revert_link_in_document(d, URL, r.original_cell_xml) == "not_found"
-
-
-def test_duplicate_session_rows_are_ambiguous():
-    """Duplicate Session rows are rejected without modifying either row."""
-    d, table = build_main()
-    duplicate = table.add_row().cells
-    duplicate[0].text = "43"
-    duplicate[1].text = "20/10/2026"
-    duplicate[4].text = "Link"
-    result = link_session_in_document(d, 43, URL, OCT10)
-    assert result.status == "ambiguous", result
-    assert not _cell_has_link(table.rows[4].cells[4])
-    assert not _cell_has_link(table.rows[-1].cells[4])

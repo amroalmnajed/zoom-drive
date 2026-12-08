@@ -1,3 +1,5 @@
+# Secret environment file must never enter the Docker build context
+.env
 # Git
 .git
 .gitignore
@@ -15,15 +17,9 @@ dist
 build
 
 # Virtual environments
-.venv
 venv
 env
 ENV
-.env
-*.zip
-.restore_tx/
-.restore_tx_journal.json
-.bot_runtime.lock
 
 # IDE
 .vscode
