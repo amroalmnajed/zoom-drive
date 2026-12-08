@@ -82,7 +82,7 @@ def test_g10_s43():
 
 def test_already_linked():
     """Already linked row reports cleanly as status."""
-    d, t = build_main()
+    d, t = build_g10()
     link_session_in_document(d, 43, URL, OCT10)
     d = roundtrip(d)
     r = link_session_in_document(d, 43, URL + "2", OCT10)
@@ -100,27 +100,27 @@ def test_g9_s26_second_table():
 
 def test_unknown_session():
     """Unknown session returns not_found status."""
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 99, URL, OCT10)
     assert r.status == "not_found"
 
 
 def test_date_fallback():
     """Date fallback works for blank session cell, but not wrong session number."""
-    d, t = build_main()
+    d, t = build_g10()
     t.rows[7].cells[0].text = ""  # blank session cell, date 18/10/2026
     r = link_session_in_document(d, 50, URL, datetime(2026, 10, 18, 9, 0))
     assert r.status == "updated", r
 
     # Date does not override a different session number
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 99, URL, datetime(2026, 10, 18, 9, 0))
     assert r.status == "not_found", r
 
 
 def test_link_styling():
     """Google blue #1155CC + underline and font preserved."""
-    d, t = build_main()
+    d, t = build_g10()
     cell = t.rows[4].cells[4]
     cell.paragraphs[0].runs[0].font.name = "Arial"
     cell.paragraphs[0].runs[0].font.size = docx.shared.Pt(11)
@@ -132,7 +132,7 @@ def test_link_styling():
 
 def test_revert_link():
     """Undo restores cell, drops relationship, 2nd undo is a no-op."""
-    d, t = build_main()
+    d, t = build_g10()
     r = link_session_in_document(d, 43, URL, OCT10)
     d = roundtrip(d)
     assert revert_link_in_document(d, URL, r.original_cell_xml) == "reverted"
