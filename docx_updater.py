@@ -40,6 +40,7 @@ from lxml import etree
 log = logging.getLogger("zoom_to_drive")
 
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
 
 # The exact colour Google Docs gives text when you press Ctrl+K and add a link.
 GOOGLE_LINK_BLUE = RGBColor(0x11, 0x55, 0xCC)  # #1155CC
@@ -338,7 +339,7 @@ def _download(drive, file_id: str) -> io.BytesIO:
     mime_type = metadata.get("mimeType", "")
 
     # Google Docs files need to be exported
-    if mime_type.startswith("application/vnd.google-apps"):
+    if mime_type == GOOGLE_DOC_MIME:
         log.info("File is a Google Docs file (mimeType=%s), exporting as .docx", mime_type)
         # export() does not accept supportsAllDrives; shared-drive files still export if the caller has access.
         request = drive.files().export(fileId=file_id, mimeType=DOCX_MIME)
@@ -368,12 +369,12 @@ def _upload(drive, file_id: str, doc) -> None:
     media = MediaIoBaseUpload(out, mimetype=DOCX_MIME, resumable=True)
 
     # If it's a Google Docs file, we need to convert it to a regular .docx file
-    if mime_type.startswith("application/vnd.google-apps"):
+    if mime_type == GOOGLE_DOC_MIME:
         log.info("Converting Google Docs file to regular .docx")
         # Update with conversion - this will convert Google Docs to binary .docx
         drive.files().update(
             fileId=file_id,
-            body={'mimeType': DOCX_MIME},
+            body={"mimeType": GOOGLE_DOC_MIME},
             media_body=media,
             supportsAllDrives=True,
             fields="id"
@@ -385,14 +386,14 @@ def _upload(drive, file_id: str, doc) -> None:
 
 def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session_num: int) -> dict:
     """
-    Add `web_view_link` to the row for `session_num` in the folder's .docx.
+    Add `web_view_link` to the row for `session_num` in a native Google Doc or .docx file.
 
     Returns a dict:
       status             "updated" | "already_linked" | "not_found" | "skipped"
       detail             human readable
       file_id/file_name  the docx that was inspected / changed
       original_cell_xml  (only when status == "updated") for undo
-    Raises ValueError only if the folder has no .docx at all.
+    Raises ValueError only if the folder has no Google Doc or .docx index file.
     """
     log.info("update_docx_in_drive called: folder_id=%s, session_num=%d, link=%s", folder_id, session_num, web_view_link[:50] if web_view_link else "None")
 
@@ -400,9 +401,14 @@ def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session
         log.warning("No web_view_link provided, skipping docx update")
         return {"status": "skipped", "detail": "no link to insert"}
 
-    # Search for .docx files by name (most reliable method)
-    query = (f"'{folder_id}' in parents and name contains '.docx' and trashed = false")
-    log.info("Searching for .docx files with query: %s", query)
+    # Search for both native Google Docs and uploaded Word documents.
+    # Native Google Docs usually have no .docx filename extension, so MIME type
+    # must be part of the query rather than relying on the file name.
+    query = (
+        f"'{folder_id}' in parents and trashed = false and "
+        f"(mimeType = '{GOOGLE_DOC_MIME}' or name contains '.docx')"
+    )
+    log.info("Searching for Google Docs and .docx index files with query: %s", query)
     result = drive.files().list(
         q=query, fields="files(id, name, mimeType)", pageSize=20,
         supportsAllDrives=True, includeItemsFromAllDrives=True,
@@ -414,14 +420,14 @@ def update_docx_in_drive(drive, folder_id: str, rec, web_view_link: str, session
         log.info("  - %s (id: %s, mimeType: %s)", f.get("name"), f.get("id"), f.get("mimeType"))
 
     if not files:
-        log.error("No .docx file found in folder %s", folder_id)
-        raise ValueError(f"No .docx file found in folder {folder_id}.")
+        log.error("No Google Docs or .docx index file found in folder %s", folder_id)
+        raise ValueError(f"No Google Docs or .docx index file found in folder {folder_id}.")
 
     when = rec.local_start()
     log.info("Recording start time: %s (local)", when)
     last: Optional[dict] = None
     for f in files:
-        log.info("Checking docx: %s (id: %s)", f["name"], f["id"])
+        log.info("Checking index document: %s (id: %s)", f["name"], f["id"])
         try:
             doc = docx.Document(_download(drive, f["id"]))
             log.info("Successfully downloaded and parsed docx: %s", f["name"])
