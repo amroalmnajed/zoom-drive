@@ -370,7 +370,7 @@ def _upload(drive, file_id: str, doc) -> None:
 
     # If it's a Google Docs file, we need to convert it to a regular .docx file
     if mime_type == GOOGLE_DOC_MIME:
-        log.info("Converting Google Docs file to regular .docx")
+        log.info("Updating native Google Doc from edited DOCX export")
         # Update with conversion - this will convert Google Docs to binary .docx
         drive.files().update(
             fileId=file_id,
