@@ -1,6 +1,6 @@
 # Zoom-to-Drive Automation
 
-An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams approved videos directly to Google Drive (bypassing local disk storage), and updates `.docx` tracking files with the uploaded video links.
+An automated pipeline that fetches Zoom cloud recordings, routes them through a Telegram approval bot, streams approved videos directly to Google Drive (bypassing local disk storage), and updates native Google Docs or `.docx` tracking files with the uploaded video links.
 
 ## Features
 
@@ -9,7 +9,7 @@ An automated pipeline that fetches Zoom cloud recordings, routes them through a 
 - **Direct Streaming**: Uploads videos directly from Zoom to Google Drive without local storage
 - **Multi-Account Support**: Routes different class videos to different Google Drive accounts
 - **Auto-Session Numbering**: Automatically detects next session number in Drive folders
-- **Docx Integration**: Updates Word documents with hyperlinks to uploaded videos
+- **Document Integration**: Updates native Google Docs and Word documents with hyperlinks to uploaded videos
 - **Undo Functionality**: Rollback uploads and docx changes via Telegram commands
 - **Resumable Uploads**: Handles network interruptions with automatic retry and resume
 
@@ -34,7 +34,7 @@ zoom-drive/
 ├── zoom_api.py          # Zoom Server-to-Server OAuth and recording fetch
 ├── drive_api.py         # Google Drive OAuth and resumable upload
 ├── telegram_bot.py      # Telegram bot with inline keyboards
-├── docx_updater.py      # Word document hyperlink management
+├── docx_updater.py      # Google Docs / Word document hyperlink management
 ├── state.py             # Processed recording state persistence
 ├── undo_store.py        # Undo history management
 ├── models.py            # Data models (Recording, ApprovalRequest)
@@ -257,7 +257,7 @@ You can deploy `zoom-drive` to Render either as a **Web Service** (eligible for 
 2. **Filter**: Skips recordings already in `processed.json`
 3. **Approve**: Sends interactive messages to Telegram for user decision
 4. **Stream**: If approved, streams video directly from Zoom to Google Drive in chunks
-5. **Update**: On successful upload, updates `.docx` file with video hyperlink
+5. **Update**: On successful upload, updates the matching Google Docs or `.docx` index with a video hyperlink
 
 ## Railway Deployment Notes
 
@@ -306,7 +306,7 @@ All configuration must be set as Railway environment variables:
 ### Docx Update Failures
 
 **Error**: "No row for session X"
-- **Solution**: Ensure the `.docx` file has a table with a "Session #" column matching the session number
+- **Solution**: Ensure the Google Doc or `.docx` index has a table with a "Session #" column matching the session number
 
 ### Telegram Not Responding
 
