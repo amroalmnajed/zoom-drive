@@ -102,3 +102,45 @@ def test_upload_keeps_native_google_doc_mime_type():
     assert update_kwargs["body"]["mimeType"] != DOCX_MIME
     assert update_kwargs["media_body"] is not None
     files.update.return_value.execute.assert_called_once()
+
+
+def test_download_exports_native_google_doc_as_docx():
+    """Native Google Docs are exported as DOCX bytes before python-docx parses them."""
+    drive = MagicMock()
+    files = drive.files.return_value
+    files.get.return_value.execute.return_value = {"mimeType": GOOGLE_DOC_MIME}
+    downloader = MagicMock()
+    downloader.next_chunk.return_value = (None, True)
+
+    with patch(
+        "googleapiclient.http.MediaIoBaseDownload",
+        return_value=downloader,
+    ):
+        output = docx_updater._download(drive, "native-google-doc-id")
+
+    files.export.assert_called_once_with(
+        fileId="native-google-doc-id",
+        mimeType=DOCX_MIME,
+    )
+    assert isinstance(output, io.BytesIO)
+
+
+def test_upload_keeps_existing_word_docx_as_word_file():
+    """The native Google Docs fix does not change the existing binary DOCX path."""
+    drive = MagicMock()
+    files = drive.files.return_value
+    files.get.return_value.execute.return_value = {"mimeType": DOCX_MIME}
+
+    document = docx.Document()
+    document.add_paragraph("Updated Word index")
+
+    with patch(
+        "googleapiclient.http.MediaIoBaseUpload",
+        return_value=object(),
+    ):
+        docx_updater._upload(drive, "word-docx-id", document)
+
+    update_kwargs = files.update.call_args.kwargs
+    assert update_kwargs["fileId"] == "word-docx-id"
+    assert "body" not in update_kwargs
+    files.update.return_value.execute.assert_called_once()
